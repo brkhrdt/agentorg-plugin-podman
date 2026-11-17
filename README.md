@@ -214,9 +214,7 @@ container does not escape that outer container.
 Configure reusable containers through **v → s → Podman containers → Container
 configurations**. Press **a** to add, Enter to edit, or **d** to remove a named
 configuration. The entry opens a field form—no raw JSON object is required.
-Choose an image from the server's local Podman store, network, UID/GID,
-allowed environment variable names, working directory and explicit RO/RW
-directory/volume defaults.
+Choose an image from the server's local Podman store, a one-line Podman run options string, network, UID/GID, allowed environment variable names, working directory and explicit RO/RW directory/volume defaults. The options string replaces global defaults wholesale; blank means no extra options. It supports single/double quotes and escaped characters, but does not expand variables or execute shell syntax.
 New entries seed runtime defaults from the current settings draft, not stale
 startup values. Environment values/credentials and arbitrary secret-bearing
 harness options are deliberately not configuration fields.
@@ -245,8 +243,8 @@ When creating or editing an agent, choose its **Container** from the existing
 configurations. **Default** is always available and uses the current server-wide
 image/runtime/grant defaults; named choices use their saved values. There is no
 separate agent image picker or manual container choice. The selection populates
-the draft, including image, runtime, cwd (when configured) and grant defaults.
-Harness, provider, model and options remain harness-owned. Review cwd coverage
+the draft, including image, runtime options, cwd (when configured) and grant defaults.
+Harness, provider, model and their own options remain harness-owned; Podman run options are only configured in the server settings form, never per agent. Review cwd coverage
 and grants before saving; launch-time protection and delegation checks remain
 authoritative. Older servers without these capabilities retain their legacy editor.
 
@@ -264,8 +262,8 @@ API discovery advertises `plugins.podman.endpoints.profiles` and `.images`:
 `podman.profiles {}` returns `{revision, profiles}`, including a synthetic `default`
 choice built from current server-wide defaults. Named catalog entries live in the
 shared core-owned `organization.settings.get/update` group `podman`, field
-`containers`, with settings schema version 4. Each entry has
-`id`, `name`, `image`, `network`, `containerUid`, `containerGid`, `env`
+`containers`, with settings schema version 5. Each entry has
+`id`, `name`, `image`, `options` (one complete Podman run options line), `network`, `containerUid`, `containerGid`, `env`
 (allowed variable names), `cwd`, `readOnlyDirs`,
 `readWriteDirs`, `readOnlyVolumes`, and `readWriteVolumes`. The core still owns
 persistence, revisions, reset, authorization and atomic change events.
@@ -288,7 +286,7 @@ destination registration survives agent restarts in the same server process, but
 need to be repeated after a server restart.
 
 The old `volumes` destination-policy map is retained as a deprecated public API/
-operator compatibility setting, omitted from the normal TUI form. Version-1/2
+operator compatibility setting, omitted from the normal TUI form. Version-1 through version-4
 migrations preserve it, including existing RO restrictions; its entries are
 **not** silently converted into grants. These settings take effect after server
 restart. Configured mappings are ordinary policy, not persisted volume identities.
@@ -303,6 +301,7 @@ or edit the settings API, and no settings MCP tool is provided.
 | Setting | Effect |
 | --- | --- |
 | `defaultImage` | Newly assigned containers without an explicit image; existing assignments remain frozen |
+| `defaultOptions` | Default Podman run options for newly assigned Default containers; existing snapshots remain frozen |
 | `network` (`pasta`, `slirp4netns`, `none`) | Future launches |
 | `containerUid`, `containerGid` (integers 1–65535) | Future launches |
 | `env` (unique variable **names**, not values) | Future launches |
@@ -334,7 +333,7 @@ with the current revision, for example:
 {"namespace":"podman","expectedRevision":0,"patch":{"defaultImage":"localhost/agentorg-pi:v2","network":"none"}}
 ```
 
-Reset removes overrides, restoring the current plugin-module startup defaults:
+Reset removes overrides, restoring the current plugin-module startup defaults (including `defaultOptions`):
 
 ```json
 {"namespace":"podman","expectedRevision":1,"reset":["defaultImage","network"]}
@@ -542,7 +541,7 @@ volume manifests. Deleting volumes is a separate trusted operator action
 ## Isolation and lifecycle
 
 Containers use private PID/IPC/mount namespaces, a non-root mapped user, dropped
-capabilities, no-new-privileges, and no privileged mode or Podman socket. Network
+capabilities and no-new-privileges by default (`--cap-drop=ALL --security-opt=no-new-privileges`). Operators may configure arbitrary `podman run` options globally or per named configuration; a named value replaces the global value, and an empty value adds none. This trusted configuration can weaken or bypass filesystem grants and isolation (for example `--privileged`, host namespaces, devices, or extra mounts), expose host resources, or break cleanup. Rootless Podman is not a guarantee of application-level isolation. Options use shell-style quoting but never invoke a shell or expand variables. Do not put secrets in options; they may appear in process listings. Existing agents retain frozen options; reselect a configuration to adopt edits. Network
 is enabled by default for provider APIs. Each agent gets only its
 own session directory (an internal writable mount, not a delegable grant), its
 private relay socket, and explicitly granted directories and named volumes.

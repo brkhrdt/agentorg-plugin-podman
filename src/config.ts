@@ -3,10 +3,12 @@ import type { ServerSettingsDefinition } from "agent-organization/plugin";
 import { ApiError, containerSettingsSchema, envSchema, networkSchema, parseSettings, type ContainerGrants } from "./policy.ts";
 import { profilesSchema, profileFields } from "./profiles.ts";
 import { validateVolumeDestination, volumeConfigSchema } from "./volumes.ts";
+import { DEFAULT_OPTIONS, optionsSchema } from "./options.ts";
 
 const executable = z.string().min(1).max(4096).refine(s => !s.startsWith("-") && !/[\0\r\n]/.test(s), "Invalid executable");
 export const configSchema = z.object({
   defaultImage: z.string().min(1).max(4096),
+  defaultOptions: optionsSchema,
   podmanExecutable: executable,
   mcpExecutable: executable,
   entrypointExecutable: executable,
@@ -28,6 +30,7 @@ export type PodmanPluginOptions = Partial<z.input<typeof configSchema>>;
 
 const builtins: PodmanConfig = {
   defaultImage: "localhost/agentorg-pi:latest",
+  defaultOptions: DEFAULT_OPTIONS,
   podmanExecutable: "podman",
   mcpExecutable: "/usr/local/bin/agentorg-podman-mcp",
   entrypointExecutable: "/usr/local/bin/agentorg-podman-exec",
@@ -58,12 +61,13 @@ export function grantDefaults(config: ContainerGrants): ContainerGrants {
 
 export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefinition {
   return {
-    namespace: "podman", title: "Podman containers", version: 4,
+    namespace: "podman", title: "Podman containers", version: 5,
     description: "Named container configurations selectable when creating agents, plus server-wide defaults. No credentials or automatic restarts.",
     defaults,
     fields: [
       { key: "defaultImage", label: "Default image", editor: "text", choicesEndpoint: "podman.choices.images", effect: "future-launch",
         description: "Fallback for agents without an explicit ancestor image. Must already exist locally at launch; images are never pulled. Saving does not probe the image or restart existing containers." },
+      { key: "defaultOptions", label: "Default Podman run options", editor: "text", effect: "future-launch", description: "One shell-style options line passed to podman run; no shell expansion. Trusted operator configuration: options can weaken isolation, bypass grants, expose host resources, or break cleanup. Do not put secrets here." },
       { key: "network", label: "Network", editor: "select", choices: ["slirp4netns", "pasta", "none"], effect: "future-launch",
         description: "Network for subsequent containers. slirp4netns disables host loopback. Provider APIs usually require networking." },
       { key: "containerUid", label: "Container UID", editor: "number", min: 1, max: 65535, effect: "future-launch",
@@ -85,13 +89,13 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
       { key: "containers", label: "Container configurations", editor: "list", effect: "future-launch",
         description: "Add named container configurations, then select one when creating an agent. Harness, provider and model remain harness-owned. Local image availability is checked on save; mount security is checked on agent creation/launch.",
         itemFields: profileFields, itemIdKey: "id", itemLabelKey: "name",
-        itemDefaultsFrom: { image: 'defaultImage', network: 'network', containerUid: 'containerUid', containerGid: 'containerGid', env: 'env',
+        itemDefaultsFrom: { image: 'defaultImage', options: 'defaultOptions', network: 'network', containerUid: 'containerUid', containerGid: 'containerGid', env: 'env',
           readOnlyDirs: 'readOnlyDirs', readWriteDirs: 'readWriteDirs', readOnlyVolumes: 'readOnlyVolumes', readWriteVolumes: 'readWriteVolumes' },
-        itemDefaults: { id: "", name: "New container", image: defaults.defaultImage, network: defaults.network,
+        itemDefaults: { id: "", name: "New container", image: defaults.defaultImage, options: defaults.defaultOptions, network: defaults.network,
           containerUid: defaults.containerUid, containerGid: defaults.containerGid, env: defaults.env,
           cwd: "", ...grantDefaults(defaults) } },
     ],
     validate: value => validateConfig(value),
-    migrate(overrides, fromVersion) { if (![1, 2].includes(fromVersion)) throw new Error("Unsupported Podman settings version"); return overrides; },
+    migrate(overrides, fromVersion) { if (![1, 2, 3, 4].includes(fromVersion)) throw new Error("Unsupported Podman settings version"); return { ...overrides, containers: Array.isArray(overrides.containers) ? overrides.containers.map((item: any) => ({ ...item, options: item.options === undefined ? DEFAULT_OPTIONS : item.options })) : overrides.containers }; },
   };
 }

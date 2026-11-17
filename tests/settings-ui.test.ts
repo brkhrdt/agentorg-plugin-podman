@@ -47,6 +47,7 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named c
     keys('\x1b[B'.repeat(await podmanGroupDownCount(client!)) + '\r'); await visible('Podman containers · server-wide'); keys('\x1b[B'.repeat(12) + '\r'); await visible('No configurations. Press a to add.');
     keys('a'); await visible('Container configurations: New container'); keys('\r'); await visible('Name · text'); keys('\x15Coding\r'); await visible('Name: Coding · edited draft');
     keys('\x1b[B\r'); await visible('Image · select an available option'); await visible('test:v1'); keys('\x1b[B\r'); await visible('Image: test:v1 · edited draft');
+    keys('\x1b[B\r'); await visible('Podman run options · text'); keys('\x15--cap-add=CHOWN --label=\"ui value\"\r'); await visible('Podman run options:');
     keys('\x1b[B\r'); await visible('Network · select an available option'); keys('\x1b[B\x1b[B\r'); await visible('Network: none · edited draft');
     keys('\x1b[B'.repeat(3) + '\r'); await visible('Default working directory · text'); keys('\x15' + workspace + '\r'); await visible('Default working directory:');
     keys('\x1b[B\x1b[B\r'); await visible('Edit Read/write directory defaults'); keys('J'); await visible('advanced JSON'); keys('\x15' + JSON.stringify([workspace]) + '\r');
@@ -61,9 +62,10 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named c
     keys('\x1b[B\r'); await visible('Create agent · root'); keys('S'); await visible('LATEST TRACKED EVENT');
     const state = await client.request<{ agents: AgentRecord[] }>('organization.snapshot'); const root = state.agents[0]!;
     expect(root.state).toBe('idle'); expect(root.settings.cwd).toBe(workspace);
-    expect(root.settings.extensions?.podman).toMatchObject({ image: 'test:v1', runtime: { network: 'none' }, profile: { name: 'Coding' }, readOnlyVolumes: ['pi'], readWriteDirs: [workspace] });
+    expect(root.settings.extensions?.podman).toMatchObject({ image: 'test:v1', runtime: { network: 'none', options: '--cap-add=CHOWN --label="ui value"' }, profile: { name: 'Coding' }, readOnlyVolumes: ['pi'], readWriteDirs: [workspace] });
     const run = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]).find(args => args[0] === 'run')!;
     expect(run).toContain('test:v1'); expect(run[run.indexOf('--network') + 1]).toBe('none'); expect(run).toContain('pi:/home/pi/.pi:ro,nocopy');
+    expect(run).toContain('--cap-add=CHOWN'); expect(run).toContain('--label=ui value'); expect(run.indexOf('--cap-add=CHOWN')).toBeLessThan(run.indexOf('--entrypoint'));
     const saved = await group(); await client.request('organization.settings.update', { namespace: 'podman', expectedRevision: saved.revision, patch: { containers: [] } });
     expect((await client.request<AgentRecord>('agent.get', { agentId: root.id })).generation).toBe(root.generation);
   } finally { await ui?.close(); client?.close(); await server?.close(); rmSync(dir, { recursive: true, force: true }); }

@@ -14,6 +14,7 @@ import { mountIdentity } from "./mounts.ts";
 import { Volumes, volumeNameSchema } from "./volumes.ts";
 import { grantDefaults, podmanServerSettings, startupConfig, validateConfig, type PodmanConfig, type PodmanPluginOptions } from "./config.ts";
 import { configuredGrants, effectiveImage, effectiveRuntime } from "./inheritance.ts";
+import { legacyRuntimeSnapshot, tokenizeOptions } from "./options.ts";
 export { effectiveImage } from "./inheritance.ts";
 
 const exec = promisify(execFile);
@@ -90,7 +91,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
     host.registerSettings({ namespace: "podman", validate: parseSettings, migrate(settings, context) {
       const extensions = settings.extensions as Record<string, unknown> | undefined;
       const current = parseSettings(extensions?.podman);
-      if (current.executionEnvironment) return settings;
+      if (current.executionEnvironment) {
+        if (current.executionEnvironment !== "container" || current.runtime?.options !== undefined) return settings;
+        return { ...settings, extensions: { ...extensions, podman: { ...current, runtime: legacyRuntimeSnapshot(current.runtime, { network: config.network, containerUid: config.containerUid, containerGid: config.containerGid, env: config.env }) } } };
+      }
       // Freeze every legacy agent's effective container selection before any root can switch environments.
       const agent = context?.agent;
       const agents = context?.agents;
@@ -101,7 +105,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         executionEnvironment: "container" as const,
         image: agent && agents ? effectiveImage(agent, agents, config.defaultImage) : current.image ?? config.defaultImage,
         imageInherited: !current.image,
-        runtime: runtime ?? { network: config.network, containerUid: config.containerUid, containerGid: config.containerGid, env: config.env },
+        runtime: legacyRuntimeSnapshot(runtime, { network: config.network, containerUid: config.containerUid, containerGid: config.containerGid, env: config.env }),
         configGrants: configured ?? { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] },
       };
       return { ...settings, extensions: { ...extensions, podman: container } };
@@ -160,8 +164,21 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // Use the proposed settings, not the agent's previous configuration snapshot.
       const priorAssignment = parseSettings(agent.settings.extensions?.podman);
       const hasPriorAssignment = priorAssignment.executionEnvironment === "container" && priorAssignment.image !== undefined && priorAssignment.runtime !== undefined && priorAssignment.configGrants !== undefined;
+      const selectedOptions = (profile: NonNullable<typeof value.profile>) => {
+        const catalog = currentConfig();
+        if (profile.id === "default") return catalog.defaultOptions;
+        const found = catalog.containers.find(item => item.id === profile.id);
+        if (!found) throw new ApiError("CONFLICT", "Container configuration was removed; select a current configuration");
+        return found.options;
+      };
       const configured = value.configGrants ?? (hasPriorAssignment ? priorAssignment.configGrants : configuredGrants({ ...agent, settings }, agents));
       const input = configured ? { ...value, configGrants: configured } : value;
+      // Derive runtime options from the normalized proposed namespace, never from
+      // supplied runtime.options. A changed selection gets the catalog snapshot;
+      // unrelated edits preserve the frozen assignment, including explicit empty.
+      const profileChanged = value.profile !== undefined && !isDeepStrictEqual(value.profile, priorAssignment.profile);
+      const optionsSnapshot = profileChanged ? selectedOptions(value.profile!)
+        : priorAssignment.runtime?.options ?? effectiveRuntime({ ...agent, settings }, agents)?.options ?? currentConfig().defaultOptions;
       // Materialize a complete assignment on new/reselected containers. Preserve a prior
       // snapshot when a partial namespace replacement edits unrelated grants/settings.
       const assigned = !launch ? { ...input,
@@ -170,9 +187,9 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         // otherwise a changed image/profile is a new local selection.
         imageInherited: input.imageInherited ?? (input.image === null ? true : hasPriorAssignment && ((input.image !== undefined && input.image !== priorAssignment.image) || (input.profile !== undefined && !isDeepStrictEqual(input.profile, priorAssignment.profile))) ? false
           : hasPriorAssignment ? priorAssignment.imageInherited : input.image === undefined),
-        runtime: input.runtime ?? (hasPriorAssignment ? priorAssignment.runtime : effectiveRuntime({ ...agent, settings }, agents)) ?? {
+        runtime: { ...(input.runtime ?? (hasPriorAssignment ? priorAssignment.runtime : effectiveRuntime({ ...agent, settings }, agents)) ?? {
           network: currentConfig().network, containerUid: currentConfig().containerUid, containerGid: currentConfig().containerGid, env: currentConfig().env,
-        },
+        }), options: optionsSnapshot },
         profile: input.profile ?? (hasPriorAssignment ? priorAssignment.profile : undefined),
         configGrants: input.configGrants ?? (hasPriorAssignment ? priorAssignment.configGrants : { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] }),
       } : input;
@@ -196,6 +213,21 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         if (selected.revision !== catalog.revision || (selected.id !== "default" && !currentConfig().containers.some(profile => profile.id === selected.id)))
           throw new ApiError("CONFLICT", "Container configuration changed or was removed; select it again before creating the agent");
       }
+      const requestedPodman = (context.settingsPatch?.extensions as Record<string, unknown> | undefined)?.podman;
+      const requestedOptions = requestedPodman && typeof requestedPodman === "object" ? (requestedPodman as any).runtime?.options : undefined;
+      const nextSettings = parseSettings(context.agent.settings.extensions?.podman);
+      const oldSettings = parseSettings(context.previous?.settings.extensions?.podman);
+      const changedProfile = nextSettings.profile !== undefined && !isDeepStrictEqual(nextSettings.profile, oldSettings.profile);
+      if (requestedOptions !== undefined) {
+        if (typeof requestedOptions !== "string") throw new ApiError("INVALID_PARAMS", "Invalid Podman run options");
+        if (!changedProfile && requestedOptions !== oldSettings.runtime?.options)
+          throw new ApiError("FORBIDDEN", "Podman run options can only change by selecting a current container configuration");
+        if (changedProfile) {
+          const selectedOptions = nextSettings.profile!.id === "default" ? currentConfig().defaultOptions : currentConfig().containers.find(p => p.id === nextSettings.profile!.id)?.options;
+          if (selectedOptions === undefined || requestedOptions !== selectedOptions)
+            throw new ApiError("FORBIDDEN", "Podman run options must match the selected container configuration");
+        }
+      }
       if (context.caller.kind !== "agent" || !["agent.create", "agent.modify"].includes(context.method)) return;
       const caller = context.agents.find(a => a.id === context.caller.id)!;
       const parent = context.agents.find(a => a.id === context.agent.parentId);
@@ -203,7 +235,6 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const next = parseSettings(context.agent.settings.extensions?.podman);
       const old = parseSettings(context.previous?.settings.extensions?.podman);
       if (next.executionEnvironment !== old.executionEnvironment && !(context.method === "agent.create" && next.executionEnvironment === "container")) throw new ApiError("FORBIDDEN", "Only clients may choose execution environment");
-      const requestedPodman = (context.settingsPatch?.extensions as Record<string, unknown> | undefined)?.podman;
       const requested: ReturnType<typeof parseSettings> = requestedPodman === undefined ? parseSettings({}) : parseSettings(requestedPodman);
       const materializedChild = context.method === "agent.create";
       if (materializedChild) {
@@ -303,7 +334,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // The generation token remains exclusively on the host, even if supplied in settings.env.
       delete env.ORG_TOKEN;
       const args = ["run", "--rm", "--interactive", "--pull=never", "--name", resource.name, "--label", label,
-        `--userns=keep-id:uid=${container.containerUid},gid=${container.containerGid}`, "--user", `${container.containerUid}:${container.containerGid}`, "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        `--userns=keep-id:uid=${container.containerUid},gid=${container.containerGid}`, "--user", `${container.containerUid}:${container.containerGid}`,
         "--pid=private", "--ipc=private", "--pids-limit=256", "--network", container.network === "slirp4netns" ? "slirp4netns:allow_host_loopback=false" : container.network,
         "--workdir", settings.cwd!];
       // Parent mounts first so more specific read-only/read-write islands take precedence.
@@ -325,6 +356,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // gate. Apply those only to the harness AFTER verification. These two engine
       // env values are host-owned and also support trusted `podman exec` diagnostics.
       args.push("--env", `ORG_SOCKET=${resource.relay.path}`, "--env", `ORG_AGENT_ID=${context.agent.id}`);
+      args.push(...tokenizeOptions(container.options ?? config.defaultOptions));
       if (!spec.command || spec.command.startsWith("-")) throw new Error("Invalid container harness command");
       args.push("--entrypoint", config.entrypointExecutable, image, JSON.stringify({ mounts: identities, ...(volumeMounts.length && { volumes: volumeMounts.map(v => v.identity) }), env: childEnv }), spec.command, ...spec.args);
       const wrapped: LaunchSpec = { command: podmanExecutable, args, cwd: settings.cwd, env: { ...process.env }, inheritEnv: false,
@@ -370,7 +402,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const settings = await host.request("organization.settings.get", { namespace: "podman" }, serverCaller) as { revision: number };
       const config = currentConfig();
       const defaultProfile = { id: "default", name: "Default", image: config.defaultImage, network: config.network,
-        containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, cwd: "", ...grantDefaults(config) };
+        containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, options: config.defaultOptions, cwd: "", ...grantDefaults(config) };
       return { revision: settings.revision, profiles: [defaultProfile, ...config.containers] };
     });
     host.registerEndpoint("podman.choices.images", async (input, caller) => {
