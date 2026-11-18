@@ -119,6 +119,31 @@ test("Podman declares public server fields; validation/auth are authoritative an
   expect(f.commands()).toHaveLength(beforeSave);
 }, 15_000);
 
+test("client volume registration is durable and restored to catalog after server restart", async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  expect((await f.group()).values).toHaveProperty('volumeRegistrations.pi.destination', '/home/pi/.pi');
+  await f.restart();
+  expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi'))
+    .toMatchObject({ destination: '/home/pi/.pi', readOnly: false });
+}, 15_000);
+
+test("retained volume grants cannot launch mountless after server restart loses their destination", async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readWriteVolumes: ['pi'] } } } });
+  expect(created.status).toBe('completed');
+  const root = created.result as AgentRecord;
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:rw,nocopy');
+  await f.restart();
+  const runCount = f.runs().length;
+  const restarted = await f.mutate('agent.restart', { agentId: root.id });
+  expect(restarted.status, JSON.stringify(restarted.error ?? restarted)).toBe('completed');
+  expect(f.runs()).toHaveLength(runCount + 1);
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:rw,nocopy');
+}, 15_000);
+
 test("global run options replace built-ins wholesale and explicit empty adds no options", async () => {
   const f = await fixture(15_000);
   await f.update({ defaultOptions: `--log-driver=journald --label='global line'` });
