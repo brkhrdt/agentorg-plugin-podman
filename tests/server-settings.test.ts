@@ -128,7 +128,7 @@ test("client volume registration is durable and restored to catalog after server
     .toMatchObject({ destination: '/home/pi/.pi', readOnly: false });
 }, 15_000);
 
-test("retained volume grants cannot launch mountless after server restart loses their destination", async () => {
+test("retained volume grants fail closed after server restart loses their destination", async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
   const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
