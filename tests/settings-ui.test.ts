@@ -17,6 +17,10 @@ interface TerminalClient {
   visible(text: string): Promise<void>;
   close(): Promise<void>;
 }
+async function loadTerminalClient(): Promise<{ terminalClient(socket: string, directory: string): TerminalClient }> {
+  const moduleUrl = new URL('../../agentorg-tui/tests/terminal.ts', import.meta.url);
+  return await import(moduleUrl.href) as { terminalClient(socket: string, directory: string): TerminalClient };
+}
 async function podmanGroupDownCount(client: OrganizationClient): Promise<number> {
   const catalog = await client.request<{ groups: Array<{ namespace: string }> }>('organization.settings.list', {});
   const index = catalog.groups.findIndex(group => group.namespace === 'podman');
@@ -24,9 +28,15 @@ async function podmanGroupDownCount(client: OrganizationClient): Promise<number>
   // The menu's first row is read-only Organization facts; plugin groups follow catalog order.
   return index + 1;
 }
+async function podmanContainersFieldDownCount(client: OrganizationClient): Promise<number> {
+  const group = await client.request<ServerSettingsView>('organization.settings.get', { namespace: 'podman' });
+  // The TUI editor hides deprecated fields, and Podman has no extra skills row.
+  const index = group.fields.filter(field => !field.deprecated).findIndex(field => field.key === 'containers');
+  if (index < 0) throw new Error('Podman container configurations field is missing from server settings');
+  return index;
+}
 test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named configuration with discovered image/volume choices, then selects it to create an isolated agent", async () => {
-  const modulePath: string = '../../agentorg-tui/tests/terminal.ts';
-  const { terminalClient } = await import(modulePath) as { terminalClient(socket: string, directory: string): TerminalClient };
+  const { terminalClient } = await loadTerminalClient();
   const dir = mkdtempSync(join(tmpdir(), 'podman-profile-ui-'));
   const workspace = join(dir, 'workspace'), volume = join(dir, 'volume'); mkdirSync(workspace); mkdirSync(volume);
   const volumeFile = join(dir, 'volumes.json'), imageFile = join(dir, 'images.json'), log = join(dir, 'commands.jsonl'), executable = join(dir, 'podman');
@@ -44,10 +54,10 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named c
     const group = () => client!.request<ServerSettingsView>('organization.settings.get', { namespace: 'podman' });
     ui = terminalClient(server.organization.socketPath, dir); const { keys, visible } = ui;
     await visible('connected'); keys('v'); await visible('CLIENT ONLY'); keys('s'); await visible('Podman containers · shared server settings');
-    keys('\x1b[B'.repeat(await podmanGroupDownCount(client!)) + '\r'); await visible('Podman containers · server-wide'); keys('\x1b[B'.repeat(12) + '\r'); await visible('No configurations. Press a to add.');
+    keys('\x1b[B'.repeat(await podmanGroupDownCount(client!)) + '\r'); await visible('Podman containers · server-wide'); keys('\x1b[B'.repeat(await podmanContainersFieldDownCount(client!)) + '\r'); await visible('No configurations. Press a to add.');
     keys('a'); await visible('Container configurations: New container'); keys('\r'); await visible('Name · text'); keys('\x15Coding\r'); await visible('Name: Coding · edited draft');
     keys('\x1b[B\r'); await visible('Image · select an available option'); await visible('test:v1'); keys('\x1b[B\r'); await visible('Image: test:v1 · edited draft');
-    keys('\x1b[B\r'); await visible('Podman run options · text'); keys('\x15--cap-add=CHOWN --label=\"ui value\"\r'); await visible('Podman run options:');
+    keys('\x1b[B\r'); await visible('Podman run options · Replaces global defaults entirely'); keys('\x15--cap-add=CHOWN --label=\"ui value\"\r'); await visible('Podman run options:');
     keys('\x1b[B\r'); await visible('Network · select an available option'); keys('\x1b[B\x1b[B\r'); await visible('Network: none · edited draft');
     keys('\x1b[B'.repeat(3) + '\r'); await visible('Default working directory · text'); keys('\x15' + workspace + '\r'); await visible('Default working directory:');
     keys('\x1b[B\x1b[B\r'); await visible('Edit Read/write directory defaults'); keys('J'); await visible('advanced JSON'); keys('\x15' + JSON.stringify([workspace]) + '\r');
@@ -58,8 +68,9 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named c
     expect((await group()).revision).toBe(0); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server');
     expect((await group()).values.containers).toHaveLength(1);
     keys('\x1b'); await visible('shared by all clients'); keys('\x1b'); await visible('CLIENT ONLY'); keys('\x1b'); await visible('LATEST TRACKED EVENT');
-    keys('n'); await visible('Create agent · root'); keys('\x1b[B'.repeat(9) + '\r'); await visible('Container · select an available option'); await visible('Coding · test:v1 · none');
-    keys('\x1b[B\r'); await visible('Create agent · root'); keys('S'); await visible('LATEST TRACKED EVENT');
+    keys('n'); await visible('Create agent · root'); keys('\x1b[B'.repeat(9) + '\r'); await visible('Execution environment · select an available option'); await visible('Coding · test:v1 · none');
+    // Root environment choices are Host, Default, then Coding; select the named profile, not Default.
+    keys('\x1b[B\x1b[B\r'); await visible('Create agent · root'); keys('S'); await visible('LATEST TRACKED EVENT');
     const state = await client.request<{ agents: AgentRecord[] }>('organization.snapshot'); const root = state.agents[0]!;
     expect(root.state).toBe('idle'); expect(root.settings.cwd).toBe(workspace);
     expect(root.settings.extensions?.podman).toMatchObject({ image: 'test:v1', runtime: { network: 'none', options: '--cap-add=CHOWN --label="ui value"' }, profile: { name: 'Coding' }, readOnlyVolumes: ['pi'], readWriteDirs: [workspace] });
@@ -72,8 +83,7 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named c
 }, 30_000);
 
 test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== '1')('four default RO/RW lists seed new configurations and new agent drafts, without changing existing agents or creating pin files', async () => {
-  const modulePath: string = '../../agentorg-tui/tests/terminal.ts';
-  const { terminalClient } = await import(modulePath) as { terminalClient(socket: string, directory: string): TerminalClient };
+  const { terminalClient } = await loadTerminalClient();
   const dir = mkdtempSync(join(tmpdir(), 'podman-default-grants-ui-'));
   const workspace = join(dir, 'workspace'), readonly = join(dir, 'readonly'); mkdirSync(workspace); mkdirSync(readonly);
   const volumeFile = join(dir, 'volumes.json'), log = join(dir, 'commands.jsonl'), executable = join(dir, 'podman');
@@ -100,7 +110,7 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== '1')('four default RO/RW lists s
     await visible('Read/write volumes: [1 entries'); expect((await group()).revision).toBe(0); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server · no agents restarted');
     const defaults = { readOnlyDirs: [readonly], readWriteDirs: [workspace], readOnlyVolumes: ['pi'], readWriteVolumes: ['extra'] };
     expect((await group()).effective).toMatchObject(defaults); expect((await group()).restartRequired).toEqual([]);
-    keys('\x1b[B'.repeat(12) + '\r'); await visible('No configurations. Press a to add.'); keys('a'); await visible('Container configurations: New container');
+    keys('\x1b[B'.repeat(await podmanContainersFieldDownCount(client!)) + '\r'); await visible('No configurations. Press a to add.'); keys('a'); await visible('Container configurations: New container');
     await visible('Read-only volumes: [1 entries'); await visible('Read/write volumes: [1 entries'); await visible('Read/write directory defaults: [1 entries');
     keys('\x1b'); await visible('Container configurations · named configurations'); keys('\x1b'); await visible('Podman containers · server-wide'); keys('\x1b'); await visible('shared by all clients'); keys('\x1b'); await visible('CLIENT ONLY'); keys('\x1b'); await visible('LATEST TRACKED EVENT');
     keys('n'); await visible('Create agent · root'); keys('\x1b[B'.repeat(4) + '\r'); await visible('Edit cwd'); keys('\x15' + workspace + '\r'); await visible('Create agent · root'); keys('S'); await visible('LATEST TRACKED EVENT');
@@ -116,8 +126,7 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== '1')('four default RO/RW lists s
 }, 30_000);
 
 test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI discovers Podman fields and confirms saves, collection deletion and resets", async () => {
-  const modulePath: string = "../../agentorg-tui/tests/terminal.ts";
-  const { terminalClient } = await import(modulePath) as { terminalClient(socket: string, directory: string): TerminalClient };
+  const { terminalClient } = await loadTerminalClient();
   const dir = mkdtempSync(join(tmpdir(), "podman-settings-ui-"));
   const executable = join(dir, "podman");
   writeFileSync(executable, '#!/bin/sh\nif [ "$1" = info ]; then printf \'%s\\n\' \'{"host":{"security":{"rootless":true}},"store":{}}\'; fi\n');

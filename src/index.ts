@@ -176,7 +176,11 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // Derive runtime options from the normalized proposed namespace, never from
       // supplied runtime.options. A changed selection gets the catalog snapshot;
       // unrelated edits preserve the frozen assignment, including explicit empty.
-      const profileChanged = value.profile !== undefined && !isDeepStrictEqual(value.profile, priorAssignment.profile);
+      // During agent.create the core calls beforeSettings with the new agent's
+      // proposed settings already attached, so equal profile values do not imply
+      // an existing frozen snapshot. Distinguish it by persisted agent identity.
+      const isNewAgent = !agents.some(record => record.id === agent.id);
+      const profileChanged = value.profile !== undefined && (isNewAgent || !isDeepStrictEqual(value.profile, priorAssignment.profile));
       const optionsSnapshot = profileChanged ? selectedOptions(value.profile!)
         : priorAssignment.runtime?.options ?? effectiveRuntime({ ...agent, settings }, agents)?.options ?? currentConfig().defaultOptions;
       // Materialize a complete assignment on new/reselected containers. Preserve a prior

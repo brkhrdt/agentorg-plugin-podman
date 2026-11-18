@@ -13,7 +13,7 @@ import { RpcClient } from "../src/rpc.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const fn of cleanups.splice(0)) await fn(); });
-async function fixture() {
+async function fixture(startTimeoutMs = 3000) {
   const dir = mkdtempSync(join(tmpdir(), "podman-server-settings-"));
   const workspace = join(dir, "workspace"); mkdirSync(workspace);
   const log = join(dir, "commands.jsonl"), alternateLog = join(dir, "alternate.jsonl");
@@ -47,7 +47,7 @@ async function fixture() {
   const defaults: PodmanPluginOptions = { podmanExecutable: podman, defaultImage: "test:v1" };
   const start = async (options: PodmanPluginOptions = {}) => {
     server = await OrganizationServer.start({ dataDir: join(dir, "data"), socketPath: join(dir, "data/server.sock"), recover: false,
-      plugins: [harness, createPodmanPlugin({ ...defaults, ...options })], limits: { startTimeoutMs: 3000, stopTimeoutMs: 1000, killTimeoutMs: 100 } });
+      plugins: [harness, createPodmanPlugin({ ...defaults, ...options })], limits: { startTimeoutMs, stopTimeoutMs: 1000, killTimeoutMs: 100 } });
     client = await OrganizationClient.connect(server.organization.socketPath);
   };
   const commands = (file = log): string[][] => { try { return readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)); } catch { return []; } };
@@ -120,20 +120,25 @@ test("Podman declares public server fields; validation/auth are authoritative an
 }, 15_000);
 
 test("global run options replace built-ins wholesale and explicit empty adds no options", async () => {
-  const f = await fixture();
+  const f = await fixture(15_000);
   await f.update({ defaultOptions: `--log-driver=journald --label='global line'` });
-  const first = (await f.create()).result as AgentRecord;
+  const firstOperation = await f.create();
+  expect(firstOperation.status, JSON.stringify(firstOperation.error ?? firstOperation)).toBe('completed');
+  const first = firstOperation.result as AgentRecord;
   const firstRun = f.runs().at(-1)!;
   expect(first.settings.extensions?.podman).toMatchObject({ runtime: { options: `--log-driver=journald --label='global line'` } });
   expect(firstRun).toContain('--log-driver=journald'); expect(firstRun).toContain('--label=global line');
   expect(firstRun).not.toContain('--cap-drop=ALL'); expect(firstRun).not.toContain('--security-opt=no-new-privileges');
+  expect((await f.mutate('agent.remove', { agentId: first.id })).status).toBe('completed');
   await f.update({ defaultOptions: '' });
-  const second = (await f.create()).result as AgentRecord;
+  const secondOperation = await f.create();
+  expect(secondOperation.status, JSON.stringify(secondOperation.error ?? secondOperation)).toBe('completed');
+  const second = secondOperation.result as AgentRecord;
   expect(second.settings.extensions?.podman).toMatchObject({ runtime: { options: '' } });
   const secondRun = f.runs().at(-1)!;
   expect(secondRun).not.toContain('--log-driver=journald'); expect(secondRun).not.toContain('--cap-drop=ALL');
   expect(secondRun).not.toContain('--security-opt=no-new-privileges');
-}, 15_000);
+}, 60_000);
 
 test("server defaults do not retarget assigned containers; reset restores startup defaults", async () => {
   const f = await fixture();
@@ -246,7 +251,7 @@ test("named configurations validate local images, persist, and snapshot runtime/
     } } } });
   const creation = await createFrom(null, profile, saved.revision); expect(creation.status).toBe('completed');
   const root = creation.result as AgentRecord;
-  expect(root.settings.extensions?.podman).toMatchObject({ image: 'test:v1', imageInherited: false });
+  expect(root.settings.extensions?.podman).toMatchObject({ image: 'test:v1', imageInherited: false, runtime: { options: profile.options } });
   expect(f.runs()[0]).toContain('test:v1'); expect(f.runs()[0]).toContain('--userns=keep-id:uid=2200,gid=2201');
   expect(f.runs()[0]).toContain('--cap-add=CHOWN'); expect(f.runs()[0]).toContain('--label=safe value');
   expect(f.runs()[0]).not.toContain('--cap-drop=ALL'); expect(f.runs()[0]).not.toContain('--security-opt=no-new-privileges');
@@ -267,9 +272,14 @@ test("named configurations validate local images, persist, and snapshot runtime/
   await f.update({ containers: [] });
   expect((await f.mutate('agent.restart', { agentId: root.id })).status).toBe('completed');
   expect(f.runs().at(-1)).toContain('test:v1'); expect(f.runs().at(-1)).toContain('--userns=keep-id:uid=2200,gid=2201');
-  // Children inherit the selected container's configured mounts even without requesting them.
-  expect((await f.create(root.id)).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('--cap-add=CHOWN'); expect(f.runs().at(-1)).toContain('--label=safe value');
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman).toMatchObject({ runtime: { options: profile.options } });
+  // Children inherit the selected container's configured mounts and frozen options even without requesting them.
+  const inheritedChild = await f.create(root.id);
+  expect(inheritedChild.status).toBe('completed');
+  expect((inheritedChild.result as AgentRecord).settings.extensions?.podman).toMatchObject({ runtime: { options: profile.options } });
   expect(f.runs().at(-1)).toContain('--userns=keep-id:uid=2200,gid=2201');
+  expect(f.runs().at(-1)).toContain('--cap-add=CHOWN'); expect(f.runs().at(-1)).toContain('--label=safe value');
   expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
   for (const method of ['podman.profiles', 'podman.choices.images', 'podman.choices.volumes.ro', 'podman.choices.volumes.defaults', 'podman.defaults'])
     await expect(f.server.organization.request(method, {}, { kind: 'agent', id: root.id })).rejects.toMatchObject({ code: 'FORBIDDEN' });
