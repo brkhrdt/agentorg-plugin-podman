@@ -329,8 +329,8 @@ test('eligible volumes have safe discovery, explicit modes, private sessions and
   const { client, server, workspace, root, mutate, create, runs, get, volumeFile, dir } = await setup([], volumeConfig);
   await expect(server.organization.request('podman.volumes', {}, { kind: 'agent', id: root.id })).rejects.toThrow('Only clients');
   expect(await client.request<any>('podman.volumes', {})).toEqual({ volumes: [
-    { name: 'claude', ...volumeConfig.claude },
-    { name: 'pi', ...volumeConfig.pi, readOnly: false },
+    { name: 'claude', ...volumeConfig.claude, locked: 'Destination controlled by operator policy' },
+    { name: 'pi', ...volumeConfig.pi, readOnly: false, locked: 'Destination controlled by operator policy' },
     { name: 'unrelated', readOnly: false },
   ] });
   const grants = { readWriteDirs: [workspace], readWriteVolumes: ['pi'], readOnlyVolumes: ['claude'] };
