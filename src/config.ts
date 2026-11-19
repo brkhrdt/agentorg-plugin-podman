@@ -22,11 +22,13 @@ export const configSchema = z.object({
   readWriteVolumes: containerSettingsSchema.shape.readWriteVolumes,
   /** Optional operator destination/RO policy, not grants. Retained for settings compatibility. */
   volumes: volumeConfigSchema,
+  /** Durable client-managed mappings; operator mappings retain precedence. */
+  volumeRegistrations: volumeConfigSchema,
   /** Names only: trusted harness variables, never host environment or credentials. */
   env: envSchema,
 }).strict();
 export type PodmanConfig = z.output<typeof configSchema>;
-export type PodmanPluginOptions = Partial<z.input<typeof configSchema>>;
+export type PodmanPluginOptions = Partial<Omit<z.input<typeof configSchema>, 'volumeRegistrations'>>;
 
 const builtins: PodmanConfig = {
   defaultImage: "localhost/agentorg-pi:latest",
@@ -34,7 +36,7 @@ const builtins: PodmanConfig = {
   podmanExecutable: "podman",
   mcpExecutable: "/usr/local/bin/agentorg-podman-mcp",
   entrypointExecutable: "/usr/local/bin/agentorg-podman-exec",
-  containerUid: 1000, containerGid: 1000, network: "pasta", volumes: {}, containers: [],
+  containerUid: 1000, containerGid: 1000, network: "pasta", volumes: {}, volumeRegistrations: {}, containers: [],
   readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [],
   env: ["ORG_PI_CONFIG", "ORG_PI_MCP_SERVERS", "ORG_PI_EXTENSION", "AGENTORG_SKILL_FILES"],
 };
@@ -45,7 +47,7 @@ export function validateConfig(value: unknown): PodmanConfig {
   parseSettings({ image: config.defaultImage, ...grantDefaults(config) });
   const dirs = [...config.readOnlyDirs, ...config.readWriteDirs];
   if (new Set(dirs).size !== dirs.length || dirs.some(path => /[\0\r\n]/.test(path))) throw new ApiError('INVALID_PARAMS', 'Duplicate, conflicting or invalid default directories');
-  for (const entry of Object.values(config.volumes))
+  for (const entry of [...Object.values(config.volumes), ...Object.values(config.volumeRegistrations)])
     validateVolumeDestination(entry.destination, [config.mcpExecutable, config.entrypointExecutable]);
   return config;
 }
@@ -61,7 +63,7 @@ export function grantDefaults(config: ContainerGrants): ContainerGrants {
 
 export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefinition {
   return {
-    namespace: "podman", title: "Podman containers", version: 5,
+    namespace: "podman", title: "Podman containers", version: 6,
     description: "Named container configurations selectable when creating agents, plus server-wide defaults. No credentials or automatic restarts.",
     defaults,
     fields: [
@@ -80,6 +82,8 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
         description: 'Seed new client-created agent drafts and new container configurations; review before saving. Does not change existing agents/configurations or agent-created child grants. Removing defaults never deletes volume data.' })),
       { key: "volumes", label: "Legacy volume destination policy", editor: "object-map", effect: "restart", deprecated: true,
         description: 'Optional operator destination and read-only defaults; not default grants. Effective on server startup. Use the four RO/RW lists for new defaults.' },
+      { key: "volumeRegistrations", label: "Client volume destination registrations", editor: "object-map", effect: "future-launch", deprecated: true,
+        description: 'Trusted client-managed, server-wide destination mappings. Use the client volume registration/edit actions; direct policy edits are rejected. Changes affect future launches only; running agents are not restarted.' },
       { key: "podmanExecutable", label: "Host Podman executable", editor: "text", effect: "restart",
         description: "Trusted host executable (path or PATH command). Resolved and verified rootless at server initialization; existing containers/cleanup retain the current executable until restart." },
       { key: "mcpExecutable", label: "Container MCP executable", editor: "text", effect: "restart",
@@ -96,6 +100,10 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
           cwd: "", ...grantDefaults(defaults) } },
     ],
     validate: value => validateConfig(value),
-    migrate(overrides, fromVersion) { if (![1, 2, 3, 4].includes(fromVersion)) throw new Error("Unsupported Podman settings version"); return { ...overrides, containers: Array.isArray(overrides.containers) ? overrides.containers.map((item: any) => ({ ...item, options: item.options === undefined ? DEFAULT_OPTIONS : item.options })) : overrides.containers }; },
+    migrate(overrides, fromVersion) {
+      if (![1, 2, 3, 4, 5].includes(fromVersion)) throw new Error("Unsupported Podman settings version");
+      return { ...overrides, volumeRegistrations: overrides.volumeRegistrations ?? {},
+        containers: Array.isArray(overrides.containers) ? overrides.containers.map((item: any) => ({ ...item, options: item.options === undefined ? DEFAULT_OPTIONS : item.options })) : overrides.containers };
+    },
   };
 }

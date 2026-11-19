@@ -9,6 +9,7 @@ import { OrganizationClient } from "agent-organization/client";
 import type { ServerSettingsView, ServerPlugin } from "agent-organization/plugin";
 import type { AgentRecord } from 'agent-organization/types';
 import { createPodmanPlugin } from "../src/index.ts";
+import { AgentEditor } from "../../agentorg-tui/src/agent-editor.ts";
 
 // Optional cross-repository integration: normal plugin checks/tests do not depend
 // on the TUI installation. Its helper runs a real terminal client, not a mock UI.
@@ -28,12 +29,24 @@ async function podmanGroupDownCount(client: OrganizationClient): Promise<number>
   // The menu's first row is read-only Organization facts; plugin groups follow catalog order.
   return index + 1;
 }
-async function podmanContainersFieldDownCount(client: OrganizationClient): Promise<number> {
+async function podmanFieldDownCount(client: OrganizationClient, key: string): Promise<number> {
   const group = await client.request<ServerSettingsView>('organization.settings.get', { namespace: 'podman' });
-  // The TUI editor hides deprecated fields, and Podman has no extra skills row.
-  const index = group.fields.filter(field => !field.deprecated).findIndex(field => field.key === 'containers');
-  if (index < 0) throw new Error('Podman container configurations field is missing from server settings');
+  // Navigate by live descriptors; host/profile/runtime fields can shift row positions.
+  const index = group.fields.filter(field => !field.deprecated).findIndex(field => field.key === key);
+  if (index < 0) throw new Error(`Podman ${key} field is missing from server settings`);
   return index;
+}
+async function podmanContainersFieldDownCount(client: OrganizationClient): Promise<number> { return podmanFieldDownCount(client, 'containers'); }
+function rootContainerMoveCount(): number {
+  const fields = new AgentEditor(null, undefined, true, [], true, false, false, undefined, true).fields;
+  return fields.indexOf('container') - fields.indexOf('cwd');
+}
+async function podmanProfileMoveCount(client: OrganizationClient, from: string, to: string): Promise<number> {
+  const group = await client.request<ServerSettingsView>('organization.settings.get', { namespace: 'podman' });
+  const fields = group.fields.find(field => field.key === 'containers')?.itemFields ?? [];
+  const start = fields.findIndex(field => field.key === from), end = fields.findIndex(field => field.key === to);
+  if (start < 0 || end < 0) throw new Error(`Podman profile item fields are missing ${from} or ${to}`);
+  return end - start;
 }
 test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named configuration with discovered image/volume choices, then selects it to create an isolated agent", async () => {
   const { terminalClient } = await loadTerminalClient();
@@ -58,14 +71,14 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named c
     keys('a'); await visible('Container configurations: New container'); keys('\r'); await visible('Name · text'); keys('\x15Coding\r'); await visible('Name: Coding · edited draft');
     keys('\x1b[B\r'); await visible('Image · select an available option'); await visible('test:v1'); keys('\x1b[B\r'); await visible('Image: test:v1 · edited draft');
     keys('\x1b[B\r'); await visible('Podman run options · Replaces global defaults entirely'); keys('\x15--cap-add=CHOWN --label=\"ui value\"\r'); await visible('Podman run options:');
-    keys('\x1b[B\r'); await visible('Network · select an available option'); keys('\x1b[B\x1b[B\r'); await visible('Network: none · edited draft');
-    keys('\x1b[B'.repeat(3) + '\r'); await visible('Default working directory · text'); keys('\x15' + workspace + '\r'); await visible('Default working directory:');
-    keys('\x1b[B\x1b[B\r'); await visible('Edit Read/write directory defaults'); keys('J'); await visible('advanced JSON'); keys('\x15' + JSON.stringify([workspace]) + '\r');
+    keys('\x1b[B'.repeat(await podmanProfileMoveCount(client!, 'options', 'network')) + '\r'); await visible('Network · select an available option'); keys('\x1b[B\x1b[B\r'); await visible('Network: none · edited draft');
+    keys('\x1b[B'.repeat(await podmanProfileMoveCount(client!, 'network', 'cwd')) + '\r'); await visible('Default working directory · text'); keys('\x15' + workspace + '\r'); await visible('Default working directory:');
+    keys('\x1b[B'.repeat(await podmanProfileMoveCount(client!, 'cwd', 'readWriteDirs')) + '\r'); await visible('Edit Read/write directory defaults'); keys('J'); await visible('advanced JSON'); keys('\x15' + JSON.stringify([workspace]) + '\r');
     await visible('Edit Read/write directory defaults'); keys('S'); await visible('Read/write directory defaults: [1 entries');
     keys('\x1b[B\r'); await visible('Edit Read-only volumes'); keys('a'); await visible('Read-only volumes · select an available option'); await visible('pi → (choose container destination)'); keys('\r'); await visible('Container destination for pi'); keys('/home/pi/.pi\r');
     await visible('Edit Read-only volumes'); keys('S'); await visible('Read-only volumes: [1 entries');
     keys('S'); await visible('named configurations'); keys('S'); await visible('Container configurations: [1 entries; edit to inspect] · edited draft');
-    expect((await group()).revision).toBe(0); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server');
+    expect((await group()).revision).toBe(1); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server');
     expect((await group()).values.containers).toHaveLength(1);
     keys('\x1b'); await visible('shared by all clients'); keys('\x1b'); await visible('CLIENT ONLY'); keys('\x1b'); await visible('LATEST TRACKED EVENT');
     keys('n'); await visible('Create agent · root'); keys('\x1b[B'.repeat(9) + '\r'); await visible('Execution environment · select an available option'); await visible('Coding · test:v1 · none');
@@ -102,22 +115,23 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== '1')('four default RO/RW lists s
     const group = () => client!.request<ServerSettingsView>('organization.settings.get', { namespace: 'podman' });
     ui = terminalClient(server.organization.socketPath, dir); const { keys, visible } = ui;
     await visible('connected'); keys('v'); await visible('CLIENT ONLY'); keys('s'); await visible('Podman containers · shared server settings');
-    keys('\x1b[B'.repeat(await podmanGroupDownCount(client!)) + '\r'); await visible('Podman containers · server-wide'); keys('\x1b[B'.repeat(5) + '\r');
+    keys('\x1b[B'.repeat(await podmanGroupDownCount(client!)) + '\r'); await visible('Podman containers · server-wide'); keys('\x1b[B'.repeat(await podmanFieldDownCount(client!, 'readOnlyDirs')) + '\r');
     await visible('Edit Read-only directory defaults'); keys('J'); await visible('advanced JSON'); keys('\x15' + JSON.stringify([readonly]) + '\r'); await visible('Edit Read-only directory defaults'); keys('S');
     await visible('Read-only directory defaults: [1 entries'); keys('\x1b[B\r'); await visible('Edit Read/write directory defaults'); keys('J'); await visible('advanced JSON'); keys('\x15' + JSON.stringify([workspace]) + '\r'); await visible('Edit Read/write directory defaults'); keys('S');
     await visible('Read/write directory defaults: [1 entries'); keys('\x1b[B\r'); await visible('Edit Read-only volumes'); keys('a'); await visible('Read-only volumes · select an available option'); await visible('pi → (choose container destination)'); keys('\x1b[B\r'); await visible('Container destination for pi'); keys('/home/pi/.pi\r'); await visible('Edit Read-only volumes'); keys('S');
     await visible('Read-only volumes: [1 entries'); keys('\x1b[B\r'); await visible('Edit Read/write volumes'); keys('a'); await visible('Read/write volumes · select an available option'); await visible('extra → (choose container destination)'); keys('\r'); await visible('Container destination for extra'); keys('/home/pi/extra\r'); await visible('Edit Read/write volumes'); keys('S');
-    await visible('Read/write volumes: [1 entries'); expect((await group()).revision).toBe(0); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server · no agents restarted');
+    await visible('Read/write volumes: [1 entries'); expect((await group()).revision).toBe(2); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server · no agents restarted');
     const defaults = { readOnlyDirs: [readonly], readWriteDirs: [workspace], readOnlyVolumes: ['pi'], readWriteVolumes: ['extra'] };
     expect((await group()).effective).toMatchObject(defaults); expect((await group()).restartRequired).toEqual([]);
     keys('\x1b[B'.repeat(await podmanContainersFieldDownCount(client!)) + '\r'); await visible('No configurations. Press a to add.'); keys('a'); await visible('Container configurations: New container');
     await visible('Read-only volumes: [1 entries'); await visible('Read/write volumes: [1 entries'); await visible('Read/write directory defaults: [1 entries');
     keys('\x1b'); await visible('Container configurations · named configurations'); keys('\x1b'); await visible('Podman containers · server-wide'); keys('\x1b'); await visible('shared by all clients'); keys('\x1b'); await visible('CLIENT ONLY'); keys('\x1b'); await visible('LATEST TRACKED EVENT');
-    keys('n'); await visible('Create agent · root'); keys('\x1b[B'.repeat(4) + '\r'); await visible('Edit cwd'); keys('\x15' + workspace + '\r'); await visible('Create agent · root'); keys('S'); await visible('LATEST TRACKED EVENT');
+    keys('n'); await visible('Create agent · root'); keys('\x1b[B'.repeat(4) + '\r'); await visible('Edit cwd'); keys('\x15' + workspace + '\r'); await visible('Create agent · root');
+    keys('\x1b[B'.repeat(rootContainerMoveCount()) + '\r'); await visible('Execution environment · select an available option'); keys('\x1b[B\r'); await visible('Create agent · root'); keys('S'); await visible('LATEST TRACKED EVENT');
     const root = (await client.request<{ agents: AgentRecord[] }>('organization.snapshot')).agents[0]!;
     expect(root.state).toBe('idle'); expect(root.settings.extensions?.podman).toMatchObject(defaults);
     keys('v'); await visible('CLIENT ONLY'); keys('s'); await visible('Podman containers · shared server settings'); keys('\x1b[B'.repeat(await podmanGroupDownCount(client!)) + '\r'); await visible('Podman containers · server-wide');
-    keys('\x1b[B'.repeat(5) + 'z\x1b[Bz\x1b[Bz\x1b[Bz'); await visible('Read/write volumes: [0 entries; edit to inspect] · reset draft'); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server');
+    keys('\x1b[B'.repeat(await podmanFieldDownCount(client!, 'readOnlyDirs')) + 'z\x1b[Bz\x1b[Bz\x1b[Bz'); await visible('Read/write volumes: [0 entries; edit to inspect] · reset draft'); keys('S'); await visible('Confirm server-wide'); keys('y'); await visible('Saved on server');
     expect(await client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
     expect(await client.request<AgentRecord>('agent.get', { agentId: root.id })).toMatchObject({ id: root.id, generation: root.generation, revision: root.revision, settings: root.settings });
     expect(existsSync(join(dataDir, 'podman-volume-pins.json'))).toBe(false);
@@ -143,18 +157,18 @@ test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI discovers Podman 
     await visible("connected"); keys("v"); await visible("CLIENT ONLY"); keys("s");
     await visible("Podman containers · shared server settings");
     keys("\x1b[B".repeat(await podmanGroupDownCount(client!)) + "\r"); await visible("Podman containers · server-wide · revision 0");
-    keys("\x1b[B\r"); await visible("Network · select an available option");
+    keys("\x1b[B".repeat(await podmanFieldDownCount(client!, 'network')) + "\r"); await visible("Network · select an available option");
     keys("\x1b[B\x1b[B\r"); await visible("Network: none · edited draft"); expect((await group()).revision).toBe(0);
     keys("S"); await visible("Confirm server-wide"); expect((await group()).revision).toBe(0);
     keys("y"); await visible("revision 1"); expect((await group()).effective.network).toBe("none");
-    keys("\x1b[B".repeat(5) + "\r"); await visible("Edit Read-only directory defaults");
+    keys("\x1b[B".repeat(await podmanFieldDownCount(client!, 'readOnlyDirs')) + "\r"); await visible("Edit Read-only directory defaults");
     keys('J'); await visible('advanced JSON'); keys('\x15["/public"]\r'); await visible('Edit Read-only directory defaults'); keys('S'); await visible('[1 entries; edit to inspect] · edited draft');
     keys("S"); await visible("Confirm server-wide"); keys("y"); await visible("revision 2");
     expect((await group()).effective.readOnlyDirs).toEqual(['/public']);
-    keys("\x1b[B".repeat(5) + "z"); await visible("[0 entries; edit to inspect] · reset draft");
+    keys("\x1b[B".repeat(await podmanFieldDownCount(client!, 'readOnlyDirs')) + "z"); await visible("[0 entries; edit to inspect] · reset draft");
     keys("S"); await visible("Confirm server-wide"); keys("y"); await visible("revision 3");
     expect((await group()).restartRequired).toEqual([]); expect((await group()).overridden).toEqual(["network"]);
-    keys("\x1b[B".repeat(4) + "\r"); await visible("Edit Environment variables");
+    keys("\x1b[B".repeat(await podmanFieldDownCount(client!, 'env')) + "\r"); await visible("Edit Environment variables");
     keys("d"); await visible("ORG_PI_MCP_SERVERS"); keys("S"); await visible("[3 entries; edit to inspect] · edited draft");
     keys("S"); await visible("Confirm server-wide"); keys("y"); await visible("revision 4");
     expect((await group()).effective.env).toEqual(["ORG_PI_MCP_SERVERS", "ORG_PI_EXTENSION", "AGENTORG_SKILL_FILES"]);

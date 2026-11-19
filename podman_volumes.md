@@ -20,10 +20,10 @@ Implemented contract (revised to avoid a per-volume server/plugin allowlist):
 
 1. The operator creates/initializes volumes with Podman outside agent settings, using the same rootless Podman user as the server.
 2. `podman.volumes` discovers all existing plain local volumes without driver options. No labels, custom plugin modules, per-volume plugin entries or server restarts are required. The client-only catalog includes other applications' volumes; discovery never grants access.
-3. A trusted client selects a container destination through `podman.volume.configure({name, destination})`; the TUI prompts for it on first selection. Client registrations are process-local; operator-configured mappings come from normal server settings. Destination registration is not an agent grant. Agents cannot call this endpoint, choose destinations or redirect existing mappings.
+3. A trusted client selects a container destination through `podman.volume.configure({name, destination})`; the TUI prompts for it on first selection. Client registrations are persisted in Podman server settings and restored before recovery. Destination registration is not an agent grant. Agents cannot call this endpoint, choose destinations or redirect existing mappings.
 4. Each granted volume is mounted at its registered destination with `ro` or `rw` access. Reject duplicate names, overlapping granted destinations, conflicting directory/volume destinations, invalid names, and protected/runtime destinations.
 
-Optional operator plugin configuration supplies destination defaults and read-only policies, but is not an eligibility allowlist. Do not infer destinations from volume names. Volume identity is its exact Podman name: replacing a volume while retaining its name is accepted on the next launch. Within one server process, a registered mapping cannot be redirected or weakened; client registrations may be lost on server restart and can be registered again by a trusted client. Existing `podman-volume-pins.json` files are unused and left untouched; no migration or cleanup occurs.
+Optional operator plugin configuration supplies destination defaults and read-only policies, but is not an eligibility allowlist. Do not infer destinations from volume names. Volume identity is its exact Podman name: replacing a volume while retaining its name is accepted on the next launch. Client-managed mappings can be changed only by an explicit revision-fenced endpoint that preflights active grants and persists before changing the effective mapping. Operator mappings remain authoritative and locked. Existing `podman-volume-pins.json` files are unused and left untouched; no migration or cleanup occurs. A mapping lost by a prior process-local implementation cannot be reconstructed automatically.
 
 ## Authorization and delegation
 
@@ -36,7 +36,7 @@ Use the same grant rules as directory delegation, independently for volumes:
 - Grant replacement/revocation must use the same checks that prevent leaving existing descendants with more volume access than their ancestor chain permits.
 - Client-side create/modify remains trusted to select any eligible volume; agent-initiated child creation/modification is subject to the delegation checks.
 
-Authorization uses exact volume names, not path prefixes or substring matches. Revalidate grants at launch, including that the volume still exists and is eligible. The process-local mapping preserves destination and RO policy. A fresh device/inode manifest is captured for every launch and checked by the startup gate against the actual mount destination and mode; replacement after manifest capture is rejected.
+Authorization uses exact volume names, not path prefixes or substring matches. Revalidate grants at launch, including that the volume still exists and is eligible. Durable client mappings or current operator policy preserve destination and RO policy across server restarts. A fresh device/inode manifest is captured for every launch and checked by the startup gate against the actual mount destination and mode; replacement after manifest capture is rejected.
 
 ## Runtime and lifecycle
 
@@ -72,12 +72,13 @@ Add `readOnlyVolumes` and `readWriteVolumes` fields next to the directory grant 
 
 Use a reusable volume-list editor similar to the directory list editor:
 
-- Show current grants with add, edit, and remove actions.
+- Show current grants with add, edit, and remove actions. A distinct `m` action on an existing grant edits the server-wide destination; it does not alter the local grant draft.
 - On add/edit, request eligible volume choices from the server-side Podman endpoint, then fuzzy-filter the names as the user types.
 - Arrow keys move the highlighted choice; Enter stages it; Escape cancels. Tab may stage/complete the highlighted volume, matching the directory completion interaction.
 - Filter and selection operate on server-reported volume names, not the TUI machine's local Podman installation.
 - Display registered destination and trusted description where useful without exposing host mountpoint paths. If an existing volume has no destination, prompt the trusted user for an absolute container path and register it through the client-only endpoint before staging the grant.
 - Preserve draft values on discovery errors and allow no arbitrary volume names or destinations to bypass server validation.
+- Confirm global destination edits with old/new values, current affected-agent disclosure, and a settings revision fence. Never auto-restart agents. Do not advance an unrelated settings draft revision after registration/edit; stale drafts must conflict or refresh.
 
 The TUI must not duplicate plugin-advertised fields: either use specialized Podman fields (as it currently does for directory grants) or fully reusable plugin field descriptors, but not both.
 

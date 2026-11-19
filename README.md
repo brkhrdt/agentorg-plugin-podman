@@ -221,9 +221,11 @@ harness options are deliberately not configuration fields.
 
 Images and volumes are discovered **on the server**, never on the TUI machine.
 Volumes without a destination prompt for an absolute **container** path before
-selection. This trusted registration is process-local and survives agent restarts,
-but may need to be repeated after a server restart; it never grants an agent access
-by itself. RW choices exclude RO-only volumes.
+selection. Client registrations are persisted in Podman server settings and restored
+after server restart. Registration never grants agent access by itself; RW choices
+exclude RO-only volumes. Existing mappings have a distinct explicit global edit
+action with revision-fenced confirmation; edits affect future launches only and do
+not restart agents.
 **pasta**, **slirp4netns**, and **none** are the supported network modes; network
 is a bounded selector, not arbitrary text. The appropriate pasta/slirp4netns
 helper must be installed on the server. `slirp4netns` disables host loopback.
@@ -281,12 +283,10 @@ Saved lists seed **new client-created agent drafts** and **new configurations**
 save explicitly. They apply without a server restart and never rewrite existing
 agents or saved configurations. Agent/MCP-created children and raw API requests
 still supply explicit grants: these defaults never silently expand authority.
-Reset/deletion does not delete host data or process-local registrations. Explicit volume
-destination registration survives agent restarts in the same server process, but may
-need to be repeated after a server restart.
+Reset/deletion does not delete host data or durable client volume registrations. Existing destinations can be edited only through the explicit volume edit action; operator-managed destinations are locked.
 
 The old `volumes` destination-policy map is retained as a deprecated public API/
-operator compatibility setting, omitted from the normal TUI form. Version-1 through version-4
+operator compatibility setting, omitted from the normal TUI form. Version-1 through version-5
 migrations preserve it, including existing RO restrictions; its entries are
 **not** silently converted into grants. These settings take effect after server
 restart. Configured mappings are ordinary policy, not persisted volume identities.
@@ -308,7 +308,8 @@ or edit the settings API, and no settings MCP tool is provided.
 | `containers` (named configurations) | Newly selected agent drafts; existing snapshots unchanged |
 | `readOnlyDirs`, `readWriteDirs` | New agent drafts / new configurations |
 | `readOnlyVolumes`, `readWriteVolumes` | New agent drafts / new configurations |
-| `volumes` (deprecated compatibility destination policy; omitted from TUI) | Server restart |
+| `volumes` (deprecated operator destination policy; omitted from TUI) | Server restart |
+| `volumeRegistrations` (trusted client mappings; edit only through explicit volume actions) | Future launches |
 | `podmanExecutable` (trusted host path/PATH command) | Server restart |
 | `mcpExecutable`, `entrypointExecutable` (trusted image helpers) | Server restart |
 
@@ -317,7 +318,9 @@ launch captures one detached configuration snapshot across its asynchronous
 preparation/wrapping hooks. Restart-only fields retain their old effective values
 and display a restart-required indicator until the server reopens. The resolved
 Podman executable, cleanup commands, protected helper paths, and legacy volume
-destination policy stay consistent throughout the current server lifetime.
+destination policy stay consistent throughout the current server lifetime. The
+Podman settings schema is version 6; migrations preserve versions 1–5 and backfill
+client registrations without disturbing frozen runtime/profile options.
 
 `defaultImage` changes the fallback for **subsequent** launches, including new
 children of a running ancestor whose image is not explicitly set. Explicit agent
@@ -417,10 +420,10 @@ labels, custom plugin module or server restart is needed.** Host bind devices,
 NFS drivers and arbitrary storage plugins remain unsupported.
 
 A volume name alone does not tell the server where to mount it. The trusted client
-or TUI chooses its container destination; client registrations are process-local
-and cannot be redirected during that server process. Operator mappings are ordinary
-server settings. Agents can delegate grants but cannot discover volumes or choose
-or redirect destinations. Optional `volumes` plugin options provide defaults
+or TUI chooses its container destination; client registrations are persisted in
+Podman server settings. A destination can be changed only through the explicit,
+revision-fenced global edit action. Operator mappings are authoritative and locked.
+Agents can delegate grants but cannot discover volumes or choose or redirect destinations. Optional `volumes` plugin options provide defaults
 and RO-only policies for operators who want them; they are not an allowlist.
 
 ```sh
@@ -476,8 +479,10 @@ API clients first call the client-only `podman.volume.configure` endpoint:
 {"name": "agentorg-pi-config", "destination": "/home/pi/.pi"}
 ```
 
-This inspects the existing eligible volume and registers its name-to-destination
-policy in memory. Repeating the same registration is idempotent. Then grant it via
+This inspects the existing eligible volume and durably registers its name-to-destination
+policy in Podman server settings. Repeating the same registration is idempotent. To
+change a client-managed mapping, use the explicit `podman.volume.update` endpoint with
+the current Podman settings revision. Operator mappings cannot be overridden. Then grant it via
 `agent.create` or `agent.modify`:
 
 ```json
@@ -522,15 +527,16 @@ duplicating these descriptors).
 
 The plugin does not persist volume identity or read/write a pin file. Legacy
 `podman-volume-pins.json` files (and temporary siblings) are ignored and left
-untouched; no migration or cleanup occurs. Client registrations are process-local:
-they survive agent restart, but after a server restart a volume whose policy came
-only from a client registration must be registered again by a trusted client before
-volume-using agents can launch. Operator-configured mappings are available from
-normal server settings. A trusted client can re-register and retry after recovery.
+untouched; no migration or cleanup occurs. Client registrations are persisted as
+trusted Podman server settings and restored before recovery. Retained agent grants
+therefore keep their destination through server restarts. A mapping already lost by
+a prior process-local implementation cannot be reconstructed automatically; register
+it again. Operator-configured mappings remain authoritative and locked. Edits validate
+active grants and persist before replacing the effective mapping; they never restart agents.
 
 Volume identity is the exact name. A same-name replacement before a new launch is
-accepted using the existing process-local destination/RO policy (or current operator
-policy in a new process). Each launch captures a fresh root device/inode manifest;
+accepted using the persisted client destination/RO policy (or current operator
+policy, which takes precedence). Each launch captures a fresh root device/inode manifest;
 the native startup gate verifies that identity, exact mount destination and RO/RW
 mode before running harness code. Substitution after capture is rejected. Missing
 or ineligible volumes fail; the plugin never creates them. Later plugins cannot add,
@@ -592,7 +598,7 @@ Server-settings tests cover client/agent authorization, schema/policy validation
 no probes on reads, local-image checks before changed catalog saves, named
 configuration snapshots/deletion/stale selection, live future-launch changes without agent restarts,
 shared revisions/events, persistence/reset, pending server restarts, executable
-and helper activation, process-local volume registration loss on server restart, and same-name replacement with fresh launch verification. The optional TUI test
+and helper activation, durable volume registration restoration, explicit destination edits, and same-name replacement with fresh launch verification. The optional TUI test
 runs a real socket server and terminal client against fake rootless Podman,
 exercising image/volume/network discovery, destination registration, named
 configuration editing/confirmation, new-agent selection/launch, deletion and reset.

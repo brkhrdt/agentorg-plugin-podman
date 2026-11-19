@@ -8,10 +8,10 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import type { AgentRecord, Caller, Operation, Settings } from "agent-organization/types";
 import type { LaunchContext, LaunchSpec, PluginHost, ServerPlugin } from "agent-organization/plugin";
-import { ApiError, bindMount, canonicalFuturePath, directory, hostPath, normalize, parseSettings, permission, protect, requireDelegation, requireVolumeDelegation, roots, volumeNames, volumePermission, withConfiguredGrants } from "./policy.ts";
+import { ApiError, bindMount, canonicalFuturePath, contains, directory, hostPath, normalize, parseSettings, permission, protect, requireDelegation, requireVolumeDelegation, roots, volumeNames, volumePermission, withConfiguredGrants } from "./policy.ts";
 import { createRelay } from "./relay.ts";
 import { mountIdentity } from "./mounts.ts";
-import { Volumes, volumeNameSchema } from "./volumes.ts";
+import { Volumes, validateVolumeDestination, volumeNameSchema } from "./volumes.ts";
 import { grantDefaults, podmanServerSettings, startupConfig, validateConfig, type PodmanConfig, type PodmanPluginOptions } from "./config.ts";
 import { configuredGrants, effectiveImage, effectiveRuntime } from "./inheritance.ts";
 import { legacyRuntimeSnapshot, tokenizeOptions } from "./options.ts";
@@ -38,7 +38,33 @@ export function imageDescendants(agentId: string, agents: Readonly<AgentRecord>[
 export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlugin {
   const defaults = startupConfig(options);
   return { apiVersion: 1, name: "podman", setup(host: PluginHost) {
-    host.registerServerSettings({ ...podmanServerSettings(defaults), async validateChange(next, previous) {
+    host.registerServerSettings({ ...podmanServerSettings(defaults), async validateChange(next, previous, caller) {
+      const nextConfig = validateConfig(next), previousConfig = validateConfig(previous);
+      const changedVolumes = [...new Set([...Object.keys(nextConfig.volumeRegistrations), ...Object.keys(previousConfig.volumeRegistrations)])]
+        .filter(name => !isDeepStrictEqual(nextConfig.volumeRegistrations[name], previousConfig.volumeRegistrations[name]));
+      if (changedVolumes.length) {
+        if (caller?.kind !== 'server' || caller.id !== 'podman')
+          throw new ApiError("FORBIDDEN", "Change volume destinations through the client-only Podman volume registration/edit endpoints");
+        for (const name of changedVolumes) {
+          if (Object.hasOwn(config.volumes, name)) throw new ApiError("FORBIDDEN", `Operator volume policy cannot be overridden: ${name}`);
+          const mapping = nextConfig.volumeRegistrations[name];
+          if (!mapping) continue;
+          validateVolumeDestination(mapping.destination, [...protectedPaths, config.mcpExecutable, config.entrypointExecutable]);
+          const agents = await snapshot();
+          for (const agent of agents.filter(a => !a.removedAt)) {
+            const own = parseSettings(agent.settings.extensions?.podman);
+            const grants = withConfiguredGrants(own, configuredGrants(agent, agents) ?? parseSettings({}));
+            if (!volumeNames(grants).includes(name)) continue;
+            if (roots(grants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
+              throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with a directory grant for agent ${agent.id}`);
+            for (const other of volumeNames(grants).filter(other => other !== name)) {
+              const otherMapping = config.volumes[other] ?? nextConfig.volumes[other] ?? nextConfig.volumeRegistrations[other];
+              if (otherMapping && (contains(otherMapping.destination, mapping.destination) || contains(mapping.destination, otherMapping.destination)))
+                throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with another granted volume for agent ${agent.id}`);
+            }
+          }
+        }
+      }
       if (isDeepStrictEqual(next.containers, previous.containers)) return;
       const profiles = validateConfig(next).containers;
       const images = [...new Set(profiles.map(profile => profile.image))];
@@ -70,7 +96,20 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         throw new Error(`Podman ${args[0]} failed${failure.code ? ` (${failure.code})` : ""}: ${stderr || failure.message}`, { cause: error });
       }
     };
-    const volumes = new Volumes(config.volumes, command);
+    const volumes = new Volumes(config.volumes, command, () => currentConfig().volumeRegistrations, async (name, mapping, expectedRevision) => {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const group = await host.request("organization.settings.get", { namespace: "podman" }, serverCaller) as { revision: number; values: PodmanConfig };
+        if (expectedRevision !== undefined && group.revision !== expectedRevision) throw new ApiError("CONFLICT", "Podman settings changed; refresh volume destinations before editing");
+        const registrations = { ...group.values.volumeRegistrations, [name]: mapping };
+        try {
+          await host.request("organization.settings.update", { namespace: "podman", expectedRevision: group.revision, patch: { volumeRegistrations: registrations } }, serverCaller);
+          return;
+        } catch (error) {
+          if ((error as { code?: string }).code !== "CONFLICT" || attempt === 3) throw error;
+        }
+      }
+      throw new ApiError("CONFLICT", "Podman settings changed repeatedly; retry volume registration");
+    });
     const volumeProtectedPaths = () => [...protectedPaths, config.mcpExecutable, config.entrypointExecutable];
     async function snapshot() { return (await host.request("organization.snapshot", {}, serverCaller) as { agents: AgentRecord[] }).agents; }
     function cleanup(key: string): Promise<void> {
@@ -119,7 +158,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       settingsNamespace: "podman", serverSettingsNamespace: "podman",
       // Legacy startup hint only; mutable defaults are authoritative in server settings.
       defaultImage: config.defaultImage,
-      endpoints: { modify: "podman.modify", volumes: "podman.volumes", configureVolume: "podman.volume.configure", profiles: "podman.profiles", images: "podman.choices.images", defaults: "podman.defaults" }, imageScopes: ["node", "inherited", "all"],
+      endpoints: { modify: "podman.modify", volumes: "podman.volumes", configureVolume: "podman.volume.configure", updateVolume: "podman.volume.update", profiles: "podman.profiles", images: "podman.choices.images", defaults: "podman.defaults" }, imageScopes: ["node", "inherited", "all"],
       readOnlyDirs: true, readWriteDirs: true, readOnlyVolumes: true, readWriteVolumes: true, isolatedContainers: true, hostExecution: { rootsOnly: true, defaultForNewRoot: true }, modelDiscovery: false,
     });
     host.onInitialize(async () => {
@@ -428,6 +467,8 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       return { choices: catalog.volumes.map(v => ({ value: v.name,
         label: `${v.name} → ${v.destination ?? '(choose container destination)'}${v.readOnly ? ' · read-only' : ''}`,
         defaults: { destination: v.destination ?? '', readOnly: v.readOnly, description: v.description ?? '' },
+        ...(!Object.hasOwn(config.volumes, v.name) && v.destination && { edit: { endpoint: 'podman.volume.update', params: { name: v.name }, inputKey: 'destination', label: `Edit server-wide destination for ${v.name}` } }),
+        ...(Object.hasOwn(config.volumes, v.name) && { locked: 'Destination controlled by operator policy' }),
       })) };
     });
     for (const mode of ["ro", "rw"] as const) host.registerEndpoint(`podman.choices.volumes.${mode}`, async (input, caller) => {
@@ -436,19 +477,32 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       return { choices: catalog.volumes.filter(v => mode !== "rw" || !v.readOnly).map(v => ({ value: v.name,
         label: `${v.name} → ${v.destination ?? '(choose container destination)'}${v.description ? ` · ${v.description}` : ''}`,
         ...(!v.destination && { setup: { endpoint: 'podman.volume.configure', params: { name: v.name }, inputKey: 'destination', label: `Container destination for ${v.name} (absolute path inside container)` } }),
+        ...(!Object.hasOwn(config.volumes, v.name) && v.destination && { edit: { endpoint: 'podman.volume.update', params: { name: v.name }, inputKey: 'destination', label: `Edit server-wide destination for ${v.name}` } }),
+        ...(Object.hasOwn(config.volumes, v.name) && { locked: 'Destination controlled by operator policy' }),
       })) };
     });
 
     host.registerEndpoint("podman.volumes", async (input, caller: Caller) => {
       if (caller.kind !== "client") throw new ApiError("FORBIDDEN", "Only clients may discover eligible volumes");
       z.object({}).strict().parse(input ?? {});
-      return volumes.list(volumeProtectedPaths());
+      const catalog = await volumes.list(volumeProtectedPaths());
+      return { volumes: catalog.volumes.map(v => ({ ...v, ...(Object.hasOwn(config.volumes, v.name) && { locked: 'Destination controlled by operator policy' }) })) };
     });
 
     host.registerEndpoint("podman.volume.configure", async (input, caller: Caller) => {
       if (caller.kind !== "client") throw new ApiError("FORBIDDEN", "Only clients may configure volume destinations");
       const p = z.object({ name: volumeNameSchema, destination: z.string().min(1) }).strict().parse(input);
-      return volumes.configure(p.name, p.destination, volumeProtectedPaths());
+      const registered = await volumes.configure(p.name, p.destination, volumeProtectedPaths());
+      const settings = await host.request("organization.settings.get", { namespace: "podman" }, serverCaller) as { revision: number };
+      return { ...registered, settingsRevision: settings.revision };
+    });
+    host.registerEndpoint("podman.volume.update", async (input, caller: Caller) => {
+      if (caller.kind !== "client") throw new ApiError("FORBIDDEN", "Only clients may edit volume destinations");
+      const p = z.object({ name: volumeNameSchema, destination: z.string().min(1), expectedRevision: z.number().int().nonnegative() }).strict().parse(input);
+      const group = await host.request("organization.settings.get", { namespace: "podman" }, serverCaller) as { revision: number; values: PodmanConfig };
+      if (group.revision !== p.expectedRevision) throw new ApiError("CONFLICT", "Podman settings changed; refresh volume destinations before editing");
+      if (!group.values.volumeRegistrations[p.name]) throw new ApiError("INVALID_PARAMS", `Volume destination is not client-managed: ${p.name}`);
+      return volumes.configure(p.name, p.destination, volumeProtectedPaths(), true, p.expectedRevision);
     });
 
     // Client-only orchestration. Each step is revision-fenced; errors return completed steps

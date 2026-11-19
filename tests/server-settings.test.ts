@@ -70,7 +70,7 @@ const bootstrap = (run: string[]) => JSON.parse(run[run.indexOf("--entrypoint") 
 test("Podman declares public server fields; validation/auth are authoritative and reads/saves do not probe", async () => {
   const f = await fixture();
   const group = await f.group();
-  expect(group.plugin).toBe("podman"); expect(group.version).toBe(5); expect(group.revision).toBe(0);
+  expect(group.plugin).toBe("podman"); expect(group.version).toBe(6); expect(group.revision).toBe(0);
   expect(group.fields.map(field => field.key).sort()).toEqual(Object.keys(group.defaults).sort());
   expect(group.fields.filter(field => field.effect === "restart").map(field => field.key).sort())
     .toEqual(["volumes", "podmanExecutable", "mcpExecutable", "entrypointExecutable"].sort());
@@ -143,6 +143,86 @@ test("retained volume grants fail closed after server restart loses their destin
   expect(f.runs()).toHaveLength(runCount + 1);
   expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:rw,nocopy');
 }, 15_000);
+
+test('volume destination edits persist with revision fencing and preflight active grants', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ['pi'] } } } });
+  expect(created.status).toBe('completed');
+  const before = await f.group();
+  await expect(f.client.request('podman.volume.update', { name: 'pi', destination: '/home/pi/stale', expectedRevision: before.revision - 1 })).rejects.toMatchObject({ code: 'CONFLICT' });
+  await expect(f.client.request('podman.volume.update', { name: 'pi', destination: `${f.workspace}/nested`, expectedRevision: before.revision })).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+  await expect(f.update({ volumeRegistrations: { pi: { destination: '/home/pi/bypass', readOnly: false } } })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect(((await f.group()).values.volumeRegistrations as any).pi.destination).toBe('/home/pi/.pi');
+  const changed = await f.client.request<any>('podman.volume.update', { name: 'pi', destination: '/home/pi/.pi-new', expectedRevision: before.revision });
+  expect(changed.destination).toBe('/home/pi/.pi-new');
+  expect(((await f.group()).values.volumeRegistrations as any).pi.destination).toBe('/home/pi/.pi-new');
+  const root = created.result as AgentRecord;
+  await expect(f.server.organization.request('podman.volume.update', { name: 'pi', destination: '/home/pi/agent', expectedRevision: (await f.group()).revision }, { kind: 'agent', id: root.id })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect((await f.mutate('agent.restart', { agentId: root.id })).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi-new:ro,nocopy');
+  await f.restart();
+  expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi').destination).toBe('/home/pi/.pi-new');
+}, 20_000);
+
+test('failed settings persistence leaves the registration and effective catalog unchanged', async () => {
+  const f = await fixture();
+  const store = f.server.organization.store as any;
+  const original = store.saveServerSettings.bind(store);
+  store.saveServerSettings = (record: any) => {
+    if (record.namespace === 'podman' && record.overrides.volumeRegistrations?.pi) throw new Error('injected settings persistence failure');
+    return original(record);
+  };
+  try {
+    await expect(f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' })).rejects.toThrow('injected settings persistence failure');
+  } finally { store.saveServerSettings = original; }
+  expect((await f.group()).values.volumeRegistrations).toEqual({});
+  expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi')?.destination).toBeUndefined();
+  expect(f.runs()).toHaveLength(0);
+}, 15_000);
+
+test('concurrent edit and registration preserve both settings mappings without stale overwrite', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/one' });
+  const revision = (await f.group()).revision;
+  const peer = await OrganizationClient.connect(f.server.organization.socketPath);
+  try {
+    const outcomes = await Promise.allSettled([
+      peer.request('podman.volume.update', { name: 'pi', destination: '/home/pi/edited', expectedRevision: revision }),
+      f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' }),
+    ]);
+    const registrations = (await f.group()).values.volumeRegistrations as any;
+    expect(registrations.extra.destination).toBe('/home/pi/extra');
+    if (outcomes[0]?.status === 'rejected') expect(outcomes[0].reason).toMatchObject({ code: 'CONFLICT' });
+    else expect(registrations.pi.destination).toBe('/home/pi/edited');
+    if (registrations.pi.destination !== '/home/pi/edited') {
+      const current = await f.group();
+      await peer.request('podman.volume.update', { name: 'pi', destination: '/home/pi/edited', expectedRevision: current.revision });
+    }
+    expect(((await f.group()).values.volumeRegistrations as any).pi.destination).toBe('/home/pi/edited');
+  } finally { peer.close(); }
+}, 15_000);
+
+test('multiple durable volume grants preserve each RO/RW mode through server restart', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/one' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/two' });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ['pi'], readWriteVolumes: ['extra'] } } } });
+  expect(created.status).toBe('completed');
+  const root = created.result as AgentRecord;
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/one:ro,nocopy');
+  expect(f.runs().at(-1)).toContain('extra:/home/pi/two:rw,nocopy');
+  const revision = (await f.group()).revision;
+  await expect(f.client.request('podman.volume.update', { name: 'pi', destination: '/home/pi/two/nested', expectedRevision: revision })).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+  await expect(f.client.request('podman.volume.update', { name: 'pi', destination: '/usr/local/bin/agentorg-podman-mcp', expectedRevision: revision })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect(((await f.group()).values.volumeRegistrations as any).pi.destination).toBe('/home/pi/one');
+  await f.restart();
+  expect((await f.mutate('agent.restart', { agentId: root.id })).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/one:ro,nocopy');
+  expect(f.runs().at(-1)).toContain('extra:/home/pi/two:rw,nocopy');
+}, 20_000);
 
 test("global run options replace built-ins wholesale and explicit empty adds no options", async () => {
   const f = await fixture(15_000);
@@ -311,19 +391,31 @@ test("named configurations validate local images, persist, and snapshot runtime/
   await f.restart(); expect((await f.group()).values.containers).toEqual([]);
 }, 25_000);
 
-test.each([1, 2, 3, 4])("version-%i settings migrate additively without losing operator overrides", async version => {
+test.each([1, 2, 3, 4, 5])('version-%i settings migrate additively without losing operator overrides', async version => {
   const f = await fixture();
-  const policy = { pi: { destination: '/home/pi/.pi', readOnly: false } };
-  await f.update({ network: 'none', volumes: policy });
+  const policy = { extra: { destination: '/home/pi/extra', readOnly: false } };
+  const profile = { id: 'migration-profile', name: 'Migration', image: 'test:v1', options: '--label=migrated-profile', network: 'none',
+    containerUid: 1200, containerGid: 1201, env: [], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] };
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.update({ network: 'none', defaultOptions: '--label=migrated-default', containers: [profile], volumes: policy });
+  const selected = await f.group();
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { profile: { id: profile.id, name: profile.name, revision: selected.revision }, readWriteDirs: [f.workspace] } } } });
+  expect(created.status, JSON.stringify(created.error ?? created)).toBe('completed');
+  const root = created.result as AgentRecord;
+  expect(root.settings.extensions?.podman).toMatchObject({ runtime: { options: '--label=migrated-profile' } });
   const record = f.server.organization.store.serverSettings('podman')!;
   f.server.organization.store.saveServerSettings({ ...record, version });
   await f.restart();
   const migrated = await f.group();
-  expect(migrated.version).toBe(5); expect(migrated.revision).toBe(record.revision + 1);
-  expect(migrated.values.network).toBe('none'); expect(migrated.values.containers).toEqual([]); expect(migrated.values.volumes).toEqual(policy);
+  expect(migrated.version).toBe(6); expect(migrated.revision).toBe(record.revision + 1);
+  expect(migrated.values.network).toBe('none'); expect(migrated.values.defaultOptions).toBe('--label=migrated-default');
+  expect(migrated.values.containers).toEqual([profile]); expect(migrated.values.volumes).toEqual(policy);
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
   expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi').destination).toBe('/home/pi/.pi');
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman).toMatchObject({ runtime: { options: '--label=migrated-profile' } });
+  expect((await f.mutate('agent.restart', { agentId: root.id })).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('--label=migrated-profile');
 }, 15_000);
 
 test("missing image references fail at launch without pulling or creating an image", async () => {
@@ -384,9 +476,12 @@ test("image-scope orchestration preserves frozen descendant assignments", async 
   expect(f.runs().at(-1)).toContain("custom:v3");
 }, 15_000);
 
-test("operator volume policy changes only take effect in a new process; client mappings are not recovered", async () => {
+test("operator volume policy takes precedence while client registrations remain durable", async () => {
   const f = await fixture();
+  await f.client.request("podman.volume.configure", { name: "pi", destination: "/home/pi/.pi" });
   await f.update({ volumes: { pi: { destination: "/home/pi/.pi" } } }); await f.restart();
+  await expect(f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/other' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi').locked).toContain('operator');
   const root = (await f.create()).result as AgentRecord;
   expect((await f.mutate("agent.modify", { agentId: root.id, settings: { extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ["pi"] } } } })).status).toBe("completed");
   await f.update({ volumes: { pi: { destination: "/home/pi/redirected" } } });
@@ -398,8 +493,6 @@ test("operator volume policy changes only take effect in a new process; client m
   expect((await f.mutate("agent.restart", { agentId: root.id })).status).toBe("completed");
   expect(f.runs().at(-1)).toContain("pi:/home/pi/redirected:ro,nocopy");
   await f.update({}, ["volumes"]); await f.restart();
-  expect((await f.mutate("agent.restart", { agentId: root.id })).error?.message).toContain("Choose a container destination");
-  await f.client.request("podman.volume.configure", { name: "pi", destination: "/home/pi/.pi" });
   expect((await f.mutate("agent.restart", { agentId: root.id })).status).toBe("completed");
   expect(f.runs().at(-1)).toContain("pi:/home/pi/.pi:ro,nocopy");
 }, 20_000);

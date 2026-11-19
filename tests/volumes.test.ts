@@ -76,7 +76,7 @@ test('same-name replacement is accepted with process-local destination and fresh
   const next = await volumes.validate(grants, []);
   expect(next[0]!.identity.ino).not.toBe(first[0]!.identity.ino);
   expect((await volumes.list()).volumes[0]).toMatchObject({ name: 'pi', destination: '/home/pi/.pi', readOnly: false });
-  await expect(volumes.configure('pi', '/home/pi/.codex', [])).rejects.toThrow('already configured');
+  await expect(volumes.configure('pi', '/home/pi/.codex', [])).rejects.toThrow('controlled by operator policy');
   const configuredReadOnly = new Volumes({ pi: { ...config.pi!, readOnly: true } }, command);
   await expect(configuredReadOnly.validate(parseSettings({ readWriteVolumes: ['pi'] }), [])).rejects.toThrow('only read-only');
 });

@@ -12,7 +12,7 @@ export const volumeConfigSchema = z.record(volumeNameSchema, z.object({
 }).strict()).default({});
 type VolumeConfig = z.output<typeof volumeConfigSchema>;
 type Mapping = VolumeConfig[string];
-export interface VolumeChoice { name: string; destination?: string; description?: string; readOnly: boolean }
+export interface VolumeChoice { name: string; destination?: string; description?: string; readOnly: boolean; locked?: string }
 interface Identity { dev: string; ino: string }
 export interface VolumeMount { argument: string; identity: MountIdentity & { readOnly: boolean } }
 
@@ -24,19 +24,20 @@ export function validateVolumeDestination(path: string, protectedPaths: string[]
 }
 
 /** Discover existing plain local volumes. Destinations and permissions from the
- * optional operator config or trusted client registrations are policy, not identity.
- * Client registrations live only for this process; each launch verifies current
- * mount identity independently before handing the volume to Podman.
+ * operator config or trusted durable client registrations are policy, not identity.
+ * Each launch verifies current mount identity independently before handing the volume to Podman.
  */
 export class Volumes {
   private registrations = new Map<string, Mapping>();
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(private config: VolumeConfig, private command: (args: string[]) => Promise<string>) {
+  constructor(private config: VolumeConfig, private command: (args: string[]) => Promise<string>,
+    private persisted: () => VolumeConfig = () => ({}),
+    private persist?: (name: string, mapping: Mapping, expectedRevision?: number) => Promise<void>) {
     for (const entry of Object.values(config)) validateVolumeDestination(entry.destination);
   }
   private mapping(name: string): Mapping | undefined {
     if (Object.hasOwn(this.config, name)) return { ...this.config[name]! };
-    const registration = this.registrations.get(name);
+    const registration = this.registrations.get(name) ?? this.persisted()[name];
     return registration && { ...registration };
   }
   private async inspect(name: string): Promise<Identity> {
@@ -56,19 +57,20 @@ export class Volumes {
     this.queue = work.catch(() => {});
     return work;
   }
-  /** Caller authorization belongs to the client-only endpoint. Registration does
-   * not grant access to agents. Its destination and RO policy cannot be changed
-   * until this process exits; a new process may register policy afresh.
+  /** Registration does not grant access to agents. Explicit edits persist before
+   * the effective in-memory mapping is replaced.
    */
-  async configure(name: string, destination: string, protectedPaths: string[]): Promise<VolumeChoice> {
+  async configure(name: string, destination: string, protectedPaths: string[], edit = false, expectedRevision?: number): Promise<VolumeChoice> {
     validateVolumeDestination(destination, protectedPaths);
     return this.serialized(async () => {
+      if (Object.hasOwn(this.config, name)) throw new ApiError("FORBIDDEN", `Volume destination is controlled by operator policy: ${name}`);
       const existing = this.mapping(name);
-      if (existing && existing.destination !== destination)
+      if (existing && existing.destination !== destination && !edit)
         throw new ApiError("FORBIDDEN", `Volume destination already configured: ${name}`);
-      const mapping = existing ?? { destination, readOnly: false };
+      const mapping = { ...(existing ?? { readOnly: false }), destination };
       await this.inspect(name);
-      if (!Object.hasOwn(this.config, name)) this.registrations.set(name, { ...mapping });
+      if (!existing || existing.destination !== destination) await this.persist?.(name, mapping, expectedRevision);
+      this.registrations.set(name, { ...mapping });
       return { name, ...mapping };
     });
   }
