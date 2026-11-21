@@ -293,12 +293,14 @@ volumes**, and **Read/write volumes**. Volume lists use server-discovered picker
 on **a**; unknown destinations prompt for a path **inside the container**. Known
 destinations are reused and RW choices exclude RO-only volumes.
 
-Saved lists seed **new client-created agent drafts** and **new configurations**
-(the latter use the current settings draft, including unsaved edits). Review and
-save explicitly. They apply without a server restart and never rewrite existing
-agents or saved configurations. Agent/MCP-created children and raw API requests
-still supply explicit grants: these defaults never silently expand authority.
-Reset/deletion does not delete host data or durable client volume registrations. Existing destinations can be edited only through the explicit volume edit action; operator-managed destinations are locked.
+Directory lists seed **new client-created agent drafts** and **new configurations**;
+they are not live mounts. Volume lists instead form a live exact-name union on every
+future container launch (including descendants), without being persisted into agent
+settings. Operator RO/RW mode wins collisions with profiles or explicit grants.
+Saving does not restart containers; changing/removing defaults affects the next
+launch only. RW volume defaults are an organization-wide shared-data decision: all
+containers mounting the volume can modify the same contents. Review and save
+explicitly. Reset/deletion does not delete host data or durable client registrations. Existing destinations can be edited only through the explicit volume edit action; operator-managed destinations are locked.
 
 The old `volumes` destination-policy map is retained as a deprecated public API/
 operator compatibility setting, omitted from the normal TUI form. Version-1 through version-5
@@ -322,7 +324,7 @@ or edit the settings API, and no settings MCP tool is provided.
 | `env` (unique variable **names**, not values) | Future launches |
 | `containers` (named configurations) | Newly selected agent drafts; existing snapshots unchanged |
 | `readOnlyDirs`, `readWriteDirs` | New agent drafts / new configurations |
-| `readOnlyVolumes`, `readWriteVolumes` | New agent drafts / new configurations |
+| `readOnlyVolumes`, `readWriteVolumes` | Live volume baseline for future launches; RO/RW mode wins exact-name collisions |
 | `volumes` (deprecated operator destination policy; omitted from TUI) | Server restart |
 | `volumeRegistrations` (trusted client mappings; edit only through explicit volume actions) | Future launches |
 | `podmanExecutable` (trusted host path/PATH command) | Server restart |

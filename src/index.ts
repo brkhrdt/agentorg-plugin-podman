@@ -47,6 +47,16 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           throw new ApiError("FORBIDDEN", "Change volume destinations through the client-only Podman volume registration/edit endpoints");
         for (const name of changedVolumes) {
           if (Object.hasOwn(config.volumes, name)) throw new ApiError("FORBIDDEN", `Operator volume policy cannot be overridden: ${name}`);
+          const newMapping = nextConfig.volumeRegistrations[name];
+          if (newMapping) {
+            const baselineNames = new Set([...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes]);
+            for (const baselineName of baselineNames) {
+              if (baselineName === name) continue;
+              const baselineMapping = config.volumes[baselineName] ?? nextConfig.volumes[baselineName] ?? nextConfig.volumeRegistrations[baselineName];
+              if (baselineMapping && (contains(baselineMapping.destination, newMapping.destination) || contains(newMapping.destination, baselineMapping.destination)))
+                throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with live default volume ${baselineName}`);
+            }
+          }
           const mapping = nextConfig.volumeRegistrations[name];
           if (!mapping) continue;
           validateVolumeDestination(mapping.destination, [...protectedPaths, config.mcpExecutable, config.entrypointExecutable]);
@@ -266,9 +276,13 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         const live = liveConfig ?? currentConfig();
         const baseline = { readOnlyVolumes: live.readOnlyVolumes, readWriteVolumes: live.readWriteVolumes };
         const names = new Set([...baseline.readOnlyVolumes, ...baseline.readWriteVolumes]);
+        const roVolumes = [...new Set([...effective.readOnlyVolumes.filter(name => !names.has(name)), ...baseline.readOnlyVolumes])].sort();
+        const rwVolumes = [...new Set([...effective.readWriteVolumes.filter(name => !names.has(name)), ...baseline.readWriteVolumes])].sort();
+        if (roVolumes.length > 128 || rwVolumes.length > 128)
+          throw new ApiError("INVALID_PARAMS", "Effective live volume grants exceed the 128-volume per-mode limit");
         effective = { ...effective,
-          readOnlyVolumes: [...new Set([...effective.readOnlyVolumes.filter(name => !names.has(name)), ...baseline.readOnlyVolumes])].sort(),
-          readWriteVolumes: [...new Set([...effective.readWriteVolumes.filter(name => !names.has(name)), ...baseline.readWriteVolumes])].sort(),
+          readOnlyVolumes: roVolumes,
+          readWriteVolumes: rwVolumes,
         };
       }
       protect(effective, protectedPaths);
@@ -480,7 +494,8 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const settings = await host.request("organization.settings.get", { namespace: "podman" }, serverCaller) as { revision: number };
       const config = currentConfig();
       const defaultProfile = { id: "default", name: "Default", image: config.defaultImage, network: config.network,
-        containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, options: config.defaultOptions, cwd: "", ...grantDefaults(config) };
+        containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, options: config.defaultOptions, cwd: "",
+        ...grantDefaults(config), readOnlyVolumes: [], readWriteVolumes: [] };
       return { revision: settings.revision, profiles: [defaultProfile, ...config.containers] };
     });
     host.registerEndpoint("podman.choices.images", async (input, caller) => {

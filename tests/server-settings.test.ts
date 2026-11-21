@@ -303,12 +303,24 @@ test('four grant defaults are durable and live for future launches without persi
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
 }, 15_000);
 
+test('registration edits preflight destinations against live defaults without active agents', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  await f.update({ readOnlyVolumes: ['pi'] });
+  const before = await f.group();
+  await expect(f.client.request('podman.volume.update', { name: 'extra', destination: '/home/pi/.pi/nested', expectedRevision: before.revision }))
+    .rejects.toMatchObject({ code: 'INVALID_PARAMS', message: expect.stringContaining('live default volume pi') });
+}, 15_000);
+
 test('live volume defaults are enforced on root and descendants without persisting implicit grants', async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
   await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
   await f.client.request('podman.volume.configure', { name: 'rogue', destination: '/home/pi/rogue' });
   await f.update({ readOnlyVolumes: ['pi'], readWriteVolumes: ['extra'] });
+  const profiles = await f.client.request<any>('podman.profiles', {});
+  expect(profiles.profiles[0]).toMatchObject({ id: 'default', readOnlyVolumes: [], readWriteVolumes: [] });
   const rootCreate = await f.create(); expect(rootCreate.status).toBe('completed');
   const root = rootCreate.result as AgentRecord;
   const makeRpc = (agent: AgentRecord) => {
