@@ -22,7 +22,7 @@ async function fixture(startTimeoutMs = 3000) {
     'test:v1': 'a'.repeat(64), 'test:v2': 'b'.repeat(64), 'test:v3': 'c'.repeat(64), 'test:v4': 'd'.repeat(64),
     'explicit:v1': 'e'.repeat(64), 'custom:v3': 'f'.repeat(64), 'operator:v3': '1'.repeat(64), 'operator:v4': '2'.repeat(64),
   }));
-  const records = Object.fromEntries(["pi", "extra"].map(name => {
+  const records = Object.fromEntries(["pi", "extra", "rogue"].map(name => {
     const mountpoint = join(dir, name); mkdirSync(mountpoint);
     return [name, { Name: name, Driver: "local", Options: {}, CreatedAt: "2026-01-01", Mountpoint: mountpoint }];
   }));
@@ -297,7 +297,53 @@ test('four grant defaults are durable, detached, future-draft-only, and reset wi
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
 }, 15_000);
 
-test("restart-only paths and volume defaults persist over module defaults and stay effective until reopening", async () => {
+test('live volume defaults are enforced on root and descendants without persisting implicit grants', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  await f.client.request('podman.volume.configure', { name: 'rogue', destination: '/home/pi/rogue' });
+  await f.update({ readOnlyVolumes: ['pi'], readWriteVolumes: ['extra'] });
+  const rootCreate = await f.create(); expect(rootCreate.status).toBe('completed');
+  const root = rootCreate.result as AgentRecord;
+  const makeRpc = (agent: AgentRecord) => {
+    const run = f.runs().find(args => args.includes(`ORG_AGENT_ID=${agent.id}`))!;
+    return new RpcClient(run.find(arg => arg.startsWith('ORG_SOCKET='))!.slice('ORG_SOCKET='.length));
+  };
+  const createSubagent = async (rpc: RpcClient, readWriteVolumes: string[] = []) => {
+    const response: any = await rpc.request('mcp.call', { name: 'create_subagent', arguments: {
+      settings: { harness: 'fixture', cwd: f.workspace }, readWriteDirs: [f.workspace], ...(readWriteVolumes.length && { readWriteVolumes }),
+    } });
+    return f.client.wait(JSON.parse(response.content[0].text));
+  };
+  const rootRpc = makeRpc(root);
+  let child: AgentRecord, grandchild: AgentRecord;
+  try {
+    const childCreate = await createSubagent(rootRpc); expect(childCreate.status).toBe('completed');
+    child = childCreate.result as AgentRecord;
+  } finally { rootRpc.close(); }
+  const childRpc = makeRpc(child!);
+  try {
+    const runCount = f.runs().length;
+    const unauthorized = await createSubagent(childRpc, ['rogue']);
+    expect(unauthorized.error?.code).toBe('FORBIDDEN'); expect(f.runs()).toHaveLength(runCount);
+    const grandchildCreate = await createSubagent(childRpc); expect(grandchildCreate.status).toBe('completed');
+    grandchild = grandchildCreate.result as AgentRecord;
+  } finally { childRpc.close(); }
+  for (const agent of [root, child!, grandchild!]) {
+    const run = f.runs().find(args => args.includes(`ORG_AGENT_ID=${agent.id}`))!;
+    expect(run).toContain('pi:/home/pi/.pi:ro,nocopy');
+    expect(run).toContain('extra:/home/pi/extra:rw,nocopy');
+    expect(run.some(arg => arg.includes('rogue:/home/pi/rogue'))).toBe(false);
+    const record = await f.client.request<AgentRecord>('agent.get', { agentId: agent.id });
+    const podman = record.settings.extensions?.podman as Record<string, unknown>;
+    expect(podman.readOnlyVolumes).toEqual([]);
+    expect(podman.readWriteVolumes).toEqual([]);
+    expect(Object.hasOwn(podman, 'serverVolumeBaseline')).toBe(false);
+  }
+  expect(f.runs().every(run => !run.some(arg => arg.includes('ORG_VOLUME_DEFAULTS')))).toBe(true);
+}, 15_000);
+
+ test("restart-only paths and volume defaults persist over module defaults and stay effective until reopening", async () => {
   const f = await fixture();
   const root = (await f.create()).result as AgentRecord;
   const pending = await f.update({ defaultImage: "test:v2", podmanExecutable: f.alternate, mcpExecutable: "/opt/agentorg/mcp", entrypointExecutable: "/opt/agentorg/gate",
