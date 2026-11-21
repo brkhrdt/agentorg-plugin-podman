@@ -40,6 +40,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
   return { apiVersion: 1, name: "podman", setup(host: PluginHost) {
     host.registerServerSettings({ ...podmanServerSettings(defaults), async validateChange(next, previous, caller) {
       const nextConfig = validateConfig(next), previousConfig = validateConfig(previous);
+      // Restart-only volume policy is not live until restart; current registrations
+      // take precedence for all active destination-overlap preflights.
+      const liveVolumeMapping = (name: string) => config.volumes[name]
+        ?? nextConfig.volumeRegistrations[name] ?? nextConfig.volumes[name];
       const changedVolumes = [...new Set([...Object.keys(nextConfig.volumeRegistrations), ...Object.keys(previousConfig.volumeRegistrations)])]
         .filter(name => !isDeepStrictEqual(nextConfig.volumeRegistrations[name], previousConfig.volumeRegistrations[name]));
       if (changedVolumes.length) {
@@ -52,7 +56,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
             const baselineNames = new Set([...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes]);
             for (const baselineName of baselineNames) {
               if (baselineName === name) continue;
-              const baselineMapping = config.volumes[baselineName] ?? nextConfig.volumes[baselineName] ?? nextConfig.volumeRegistrations[baselineName];
+              const baselineMapping = liveVolumeMapping(baselineName);
               if (baselineMapping && (contains(baselineMapping.destination, newMapping.destination) || contains(newMapping.destination, baselineMapping.destination)))
                 throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with live default volume ${baselineName}`);
             }
@@ -73,7 +77,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
             if (roots(effectiveGrants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
               throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with a directory grant for agent ${agent.id}`);
             for (const other of volumeNames(effectiveGrants).filter(other => other !== name)) {
-              const otherMapping = config.volumes[other] ?? nextConfig.volumes[other] ?? nextConfig.volumeRegistrations[other];
+              const otherMapping = liveVolumeMapping(other);
               if (otherMapping && (contains(otherMapping.destination, mapping.destination) || contains(mapping.destination, otherMapping.destination)))
                 throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with another granted volume for agent ${agent.id}`);
             }
