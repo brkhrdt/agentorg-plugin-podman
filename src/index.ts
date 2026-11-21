@@ -320,8 +320,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const inheritedConfig = configuredGrants(parent, context.agents) ?? { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] };
       if (!isDeepStrictEqual(next.configGrants, old.configGrants) && !isDeepStrictEqual(next.configGrants, inheritedConfig))
         throw new ApiError("FORBIDDEN", "Agents may only inherit container configuration mounts from their parent");
-      const callerGrants = parseSettings((await normalized(caller.settings, caller, true)).extensions?.podman);
-      const parentGrants = parseSettings((await normalized(parent.settings, parent, true)).extensions?.podman);
+      // Delegation authority comes only from persisted local/profile grants, never
+      // the live operator baseline that is mounted automatically at launch.
+      const callerGrants = parseSettings((await normalized(caller.settings, caller, false)).extensions?.podman);
+      const parentGrants = parseSettings((await normalized(parent.settings, parent, false)).extensions?.podman);
       const callerHost = parseSettings(caller.settings.extensions?.podman).executionEnvironment === "host";
       const parentHost = parseSettings(parent.settings.extensions?.podman).executionEnvironment === "host";
       requireDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);

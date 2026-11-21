@@ -359,7 +359,45 @@ test('live volume defaults are enforced on root and descendants without persisti
   expect(childPodman.readOnlyVolumes).toEqual([]); expect(childPodman.readWriteVolumes).toEqual([]);
 }, 15_000);
 
- test("restart-only paths and volume defaults persist over module defaults and stay effective until reopening", async () => {
+ test('live RW defaults do not supply delegation authority to persisted RO callers', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  const rootOp = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ['extra'] } } } });
+  expect(rootOp.status).toBe('completed'); const root = rootOp.result as AgentRecord;
+  const relay = (agent: AgentRecord) => {
+    const run = f.runs().find(args => args.includes(`ORG_AGENT_ID=${agent.id}`))!;
+    return new RpcClient(run.find(arg => arg.startsWith('ORG_SOCKET='))!.slice('ORG_SOCKET='.length));
+  };
+  const call = async (rpc: RpcClient, name: string, args: unknown) => {
+    const response: any = await rpc.request('mcp.call', { name, arguments: args });
+    return f.client.wait(JSON.parse(response.content[0].text));
+  };
+  const rootRpc = relay(root); let child: AgentRecord;
+  try {
+    const childOp = await call(rootRpc, 'create_subagent', { settings: { harness: 'fixture', cwd: f.workspace },
+      readWriteDirs: [f.workspace], readOnlyVolumes: ['extra'] });
+    expect(childOp.status).toBe('completed'); child = childOp.result as AgentRecord;
+  } finally { rootRpc.close(); }
+  const childRpc = relay(child!); let grandchild: AgentRecord;
+  try {
+    const grandchildOp = await call(childRpc, 'create_subagent', { settings: { harness: 'fixture', cwd: f.workspace },
+      readWriteDirs: [f.workspace], readOnlyVolumes: ['extra'] });
+    expect(grandchildOp.status).toBe('completed'); grandchild = grandchildOp.result as AgentRecord;
+  } finally { childRpc.close(); }
+  await f.update({ readWriteVolumes: ['extra'] });
+  const mutateRpc = relay(child!);
+  try {
+    const denied = await call(mutateRpc, 'modify_subagent', { agentId: grandchild!.id, readWriteVolumes: ['extra'] });
+    expect(denied.error?.code).toBe('FORBIDDEN');
+  } finally { mutateRpc.close(); }
+  await f.update({ readWriteVolumes: [] });
+  const persisted = await f.client.request<AgentRecord>('agent.get', { agentId: grandchild!.id });
+  expect((persisted.settings.extensions?.podman as any).readOnlyVolumes).toEqual(['extra']);
+  expect((persisted.settings.extensions?.podman as any).readWriteVolumes).toEqual([]);
+}, 20_000);
+
+test("restart-only paths and volume defaults persist over module defaults and stay effective until reopening", async () => {
   const f = await fixture();
   const root = (await f.create()).result as AgentRecord;
   const pending = await f.update({ defaultImage: "test:v2", podmanExecutable: f.alternate, mcpExecutable: "/opt/agentorg/mcp", entrypointExecutable: "/opt/agentorg/gate",
