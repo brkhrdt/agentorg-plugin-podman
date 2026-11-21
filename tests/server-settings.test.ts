@@ -338,6 +338,19 @@ test('client modify validates live volume defaults without persisting or restart
     .toMatchObject({ readOnlyVolumes: [], readWriteVolumes: [] });
 }, 20_000);
 
+test('registration preflight uses live registered mapping instead of pending restart-only mapping', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  const pending = await f.update({ readOnlyVolumes: ['pi', 'extra'],
+    volumes: { pi: { destination: '/home/pi/pi-after-restart', readOnly: false } } });
+  expect(pending.restartRequired).toContain('volumes');
+  const before = await f.group();
+  await expect(f.client.request('podman.volume.update', { name: 'extra', destination: '/home/pi/.pi/nested', expectedRevision: before.revision }))
+    .rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+  expect(((await f.group()).values.volumeRegistrations as any).extra.destination).toBe('/home/pi/extra');
+}, 15_000);
+
 test('registration edits preflight destinations against live defaults without active agents', async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
