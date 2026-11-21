@@ -213,7 +213,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // Use the proposed settings, not the agent's previous configuration snapshot.
       const priorAssignment = parseSettings(agent.settings.extensions?.podman);
       if (!launch) {
-        const live = currentConfig();
+        const live = liveConfig ?? currentConfig();
         const defaults = new Set([...live.readOnlyVolumes, ...live.readWriteVolumes]);
         const persisted = agents.find(record => record.id === agent.id);
         const previouslyExplicit = new Set(persisted ? volumeNames(parseSettings(persisted.settings.extensions?.podman)) : []);
@@ -320,14 +320,18 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const inheritedConfig = configuredGrants(parent, context.agents) ?? { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] };
       if (!isDeepStrictEqual(next.configGrants, old.configGrants) && !isDeepStrictEqual(next.configGrants, inheritedConfig))
         throw new ApiError("FORBIDDEN", "Agents may only inherit container configuration mounts from their parent");
-      // Delegation authority comes only from persisted local/profile grants, never
-      // the live operator baseline that is mounted automatically at launch.
-      const callerGrants = parseSettings((await normalized(caller.settings, caller, false)).extensions?.podman);
-      const parentGrants = parseSettings((await normalized(parent.settings, parent, false)).extensions?.podman);
+      // Directory delegation retains launch normalization's canonical-path and
+      // changed-symlink fail-closed checks. Volume authority is separately derived
+      // from persisted local/profile grants, never the live launch baseline.
+      const liveConfig = currentConfig();
+      const callerGrants = parseSettings((await normalized(caller.settings, caller, true, liveConfig)).extensions?.podman);
+      const parentGrants = parseSettings((await normalized(parent.settings, parent, true, liveConfig)).extensions?.podman);
+      const callerVolumeGrants = parseSettings((await normalized(caller.settings, caller, false, liveConfig)).extensions?.podman);
+      const parentVolumeGrants = parseSettings((await normalized(parent.settings, parent, false, liveConfig)).extensions?.podman);
       const callerHost = parseSettings(caller.settings.extensions?.podman).executionEnvironment === "host";
       const parentHost = parseSettings(parent.settings.extensions?.podman).executionEnvironment === "host";
       requireDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
-      requireVolumeDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
+      requireVolumeDelegation(next, old, callerVolumeGrants, parentVolumeGrants, callerHost, parentHost);
       // Agents cannot revoke a grant while leaving a previously delegated child with greater rights.
       for (const child of context.agents.filter(a => !a.removedAt && a.parentId === context.agent.id)) {
         const grants = parseSettings(child.settings.extensions?.podman);
