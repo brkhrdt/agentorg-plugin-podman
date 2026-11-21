@@ -40,6 +40,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
   return { apiVersion: 1, name: "podman", setup(host: PluginHost) {
     host.registerServerSettings({ ...podmanServerSettings(defaults), async validateChange(next, previous, caller) {
       const nextConfig = validateConfig(next), previousConfig = validateConfig(previous);
+      // Restart-only volume policy is not live until restart; current registrations
+      // take precedence for all active destination-overlap preflights.
+      const liveVolumeMapping = (name: string) => config.volumes[name]
+        ?? nextConfig.volumeRegistrations[name] ?? nextConfig.volumes[name];
       const changedVolumes = [...new Set([...Object.keys(nextConfig.volumeRegistrations), ...Object.keys(previousConfig.volumeRegistrations)])]
         .filter(name => !isDeepStrictEqual(nextConfig.volumeRegistrations[name], previousConfig.volumeRegistrations[name]));
       if (changedVolumes.length) {
@@ -47,6 +51,16 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           throw new ApiError("FORBIDDEN", "Change volume destinations through the client-only Podman volume registration/edit endpoints");
         for (const name of changedVolumes) {
           if (Object.hasOwn(config.volumes, name)) throw new ApiError("FORBIDDEN", `Operator volume policy cannot be overridden: ${name}`);
+          const newMapping = nextConfig.volumeRegistrations[name];
+          if (newMapping) {
+            const baselineNames = new Set([...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes]);
+            for (const baselineName of baselineNames) {
+              if (baselineName === name) continue;
+              const baselineMapping = liveVolumeMapping(baselineName);
+              if (baselineMapping && (contains(baselineMapping.destination, newMapping.destination) || contains(newMapping.destination, baselineMapping.destination)))
+                throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with live default volume ${baselineName}`);
+            }
+          }
           const mapping = nextConfig.volumeRegistrations[name];
           if (!mapping) continue;
           validateVolumeDestination(mapping.destination, [...protectedPaths, config.mcpExecutable, config.entrypointExecutable]);
@@ -54,11 +68,16 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           for (const agent of agents.filter(a => !a.removedAt)) {
             const own = parseSettings(agent.settings.extensions?.podman);
             const grants = withConfiguredGrants(own, configuredGrants(agent, agents) ?? parseSettings({}));
-            if (!volumeNames(grants).includes(name)) continue;
-            if (roots(grants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
+            const defaultVolumes = { readOnlyVolumes: nextConfig.readOnlyVolumes, readWriteVolumes: nextConfig.readWriteVolumes };
+            const effectiveGrants = { ...grants,
+              readOnlyVolumes: [...new Set([...grants.readOnlyVolumes, ...defaultVolumes.readOnlyVolumes])],
+              readWriteVolumes: [...new Set([...grants.readWriteVolumes, ...defaultVolumes.readWriteVolumes])],
+            };
+            if (!volumeNames(effectiveGrants).includes(name)) continue;
+            if (roots(effectiveGrants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
               throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with a directory grant for agent ${agent.id}`);
-            for (const other of volumeNames(grants).filter(other => other !== name)) {
-              const otherMapping = config.volumes[other] ?? nextConfig.volumes[other] ?? nextConfig.volumeRegistrations[other];
+            for (const other of volumeNames(effectiveGrants).filter(other => other !== name)) {
+              const otherMapping = liveVolumeMapping(other);
               if (otherMapping && (contains(otherMapping.destination, mapping.destination) || contains(mapping.destination, otherMapping.destination)))
                 throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with another granted volume for agent ${agent.id}`);
             }
@@ -181,7 +200,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const names = (await command(["ps", "--all", "--filter", `label=${label}`, "--format", "{{.Names}}"])).split("\n").filter(Boolean);
       if (names.length) await command(["rm", "--force", "--ignore", ...names]);
     });
-    async function normalized(settings: Settings, agent: Readonly<AgentRecord>, launch = false): Promise<Settings> {
+    async function normalized(settings: Settings, agent: Readonly<AgentRecord>, launch = false, liveConfig?: PodmanConfig): Promise<Settings> {
       const rawSelection = parseSettings(settings.extensions?.podman);
       const explicitContainerIntent = !!(rawSelection.profile || rawSelection.runtime || rawSelection.image || rawSelection.configGrants || rawSelection.readOnlyDirs.length || rawSelection.readWriteDirs.length || rawSelection.readOnlyVolumes.length || rawSelection.readWriteVolumes.length);
       const selection = rawSelection.executionEnvironment ? rawSelection : { ...rawSelection, executionEnvironment: agent.parentId === null && !explicitContainerIntent ? "host" as const : "container" as const };
@@ -198,7 +217,12 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       if (!launch && !value.configGrants && value.profile) {
         const config = currentConfig();
         const selected = value.profile.id === "default" ? config : config.containers.find(item => item.id === value.profile!.id);
-        if (selected) value = { ...value, configGrants: grantDefaults(selected) };
+        if (selected) {
+          const grants = grantDefaults(selected);
+          // The synthetic default profile must not freeze live operator volume defaults.
+          value = { ...value, configGrants: value.profile.id === "default"
+            ? { ...grants, readOnlyVolumes: [], readWriteVolumes: [] } : grants };
+        }
       }
       // Use the proposed settings, not the agent's previous configuration snapshot.
       const priorAssignment = parseSettings(agent.settings.extensions?.podman);
@@ -241,11 +265,19 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         // Inherited paths need the same changed-symlink checks as local paths.
         if (cwd !== settings.cwd || !isDeepStrictEqual(value, input)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
       }
-      const effective = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      const persisted = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      const live = liveConfig ?? currentConfig();
+      const baseline = { readOnlyVolumes: live.readOnlyVolumes, readWriteVolumes: live.readWriteVolumes };
+      const names = new Set([...baseline.readOnlyVolumes, ...baseline.readWriteVolumes]);
+      const roVolumes = [...new Set([...persisted.readOnlyVolumes.filter(name => !names.has(name)), ...baseline.readOnlyVolumes])].sort();
+      const rwVolumes = [...new Set([...persisted.readWriteVolumes.filter(name => !names.has(name)), ...baseline.readWriteVolumes])].sort();
+      if (roVolumes.length > 128 || rwVolumes.length > 128)
+        throw new ApiError("INVALID_PARAMS", "Effective live volume grants exceed the 128-volume per-mode limit");
+      const effective = { ...persisted, readOnlyVolumes: roVolumes, readWriteVolumes: rwVolumes };
       protect(effective, protectedPaths);
       await volumes.validate(effective, volumeProtectedPaths());
       if (!permission(effective, cwd)) throw new ApiError("INVALID_PARAMS", "cwd must be covered by an explicit readOnlyDirs or readWriteDirs mount");
-      return { ...settings, cwd, extensions: { ...settings.extensions, podman: effective } };
+      return { ...settings, cwd, extensions: { ...settings.extensions, podman: launch ? effective : persisted } };
     }
     host.beforeSettings(normalized);
     host.beforeMutation(async context => {
@@ -291,12 +323,18 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const inheritedConfig = configuredGrants(parent, context.agents) ?? { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] };
       if (!isDeepStrictEqual(next.configGrants, old.configGrants) && !isDeepStrictEqual(next.configGrants, inheritedConfig))
         throw new ApiError("FORBIDDEN", "Agents may only inherit container configuration mounts from their parent");
-      const callerGrants = parseSettings((await normalized(caller.settings, caller, true)).extensions?.podman);
-      const parentGrants = parseSettings((await normalized(parent.settings, parent, true)).extensions?.podman);
+      // Directory delegation retains launch normalization's canonical-path and
+      // changed-symlink fail-closed checks. Volume authority is separately derived
+      // from persisted local/profile grants, never the live launch baseline.
+      const liveConfig = currentConfig();
+      const callerGrants = parseSettings((await normalized(caller.settings, caller, true, liveConfig)).extensions?.podman);
+      const parentGrants = parseSettings((await normalized(parent.settings, parent, true, liveConfig)).extensions?.podman);
+      const callerVolumeGrants = parseSettings((await normalized(caller.settings, caller, false, liveConfig)).extensions?.podman);
+      const parentVolumeGrants = parseSettings((await normalized(parent.settings, parent, false, liveConfig)).extensions?.podman);
       const callerHost = parseSettings(caller.settings.extensions?.podman).executionEnvironment === "host";
       const parentHost = parseSettings(parent.settings.extensions?.podman).executionEnvironment === "host";
       requireDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
-      requireVolumeDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
+      requireVolumeDelegation(next, old, callerVolumeGrants, parentVolumeGrants, callerHost, parentHost);
       // Agents cannot revoke a grant while leaving a previously delegated child with greater rights.
       for (const child of context.agents.filter(a => !a.removedAt && a.parentId === context.agent.id)) {
         const grants = parseSettings(child.settings.extensions?.podman);
@@ -345,7 +383,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       if (parseSettings(context.agent.settings.extensions?.podman).executionEnvironment === "host") return;
       for (const path of [context.socketPath, await canonicalFuturePath(context.socketPath)])
         if (!protectedPaths.includes(path)) protectedPaths.push(path);
-      await normalized(context.agent.settings, context.agent, true);
+      await normalized(context.agent.settings, context.agent, true, config);
       const agent = context.agent;
       const key = agent.generation!;
       const slug = agent.name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/g, "") || "agent";
@@ -364,7 +402,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const config = launchConfigs.get(context);
       const resource = resources.get(context.agent.generation!);
       if (!config || !resource || context.executionEnvironment !== "container") throw new Error("Missing container launch preparation");
-      const settings = await normalized(context.agent.settings, context.agent, true);
+      const settings = await normalized(context.agent.settings, context.agent, true, config);
       if (spec.cwd !== undefined && await directory(spec.cwd) !== settings.cwd) throw new ApiError("FORBIDDEN", "Harness cwd differs from the permitted container cwd");
       const grants = parseSettings(settings.extensions?.podman);
       protect(grants, [...protectedPaths, dirname(resource.relay.path)]);
@@ -423,7 +461,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const reserved = new Set(["ORG_SOCKET", "ORG_TOKEN", "ORG_AGENT_ID"]);
       for (const name of new Set([...Object.keys(hostEnv), ...Object.keys(spec.env ?? {})]))
         if (!reserved.has(name) && spec.env?.[name] !== hostEnv[name]) throw new ApiError("FORBIDDEN", `Final Podman environment changed ${name}`);
-      await normalized(context.agent.settings, context.agent, true);
+      await normalized(context.agent.settings, context.agent, true, launchConfigs.get(context));
     });
     host.onEvent(async event => {
       if (!["agent.state", "agent.removed"].includes(event.type)) return;
@@ -445,7 +483,8 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const settings = await host.request("organization.settings.get", { namespace: "podman" }, serverCaller) as { revision: number };
       const config = currentConfig();
       const defaultProfile = { id: "default", name: "Default", image: config.defaultImage, network: config.network,
-        containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, options: config.defaultOptions, cwd: "", ...grantDefaults(config) };
+        containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, options: config.defaultOptions, cwd: "",
+        ...grantDefaults(config), readOnlyVolumes: [], readWriteVolumes: [] };
       return { revision: settings.revision, profiles: [defaultProfile, ...config.containers] };
     });
     host.registerEndpoint("podman.choices.images", async (input, caller) => {

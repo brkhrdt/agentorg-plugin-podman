@@ -22,7 +22,7 @@ async function fixture(startTimeoutMs = 3000) {
     'test:v1': 'a'.repeat(64), 'test:v2': 'b'.repeat(64), 'test:v3': 'c'.repeat(64), 'test:v4': 'd'.repeat(64),
     'explicit:v1': 'e'.repeat(64), 'custom:v3': 'f'.repeat(64), 'operator:v3': '1'.repeat(64), 'operator:v4': '2'.repeat(64),
   }));
-  const records = Object.fromEntries(["pi", "extra"].map(name => {
+  const records = Object.fromEntries(["pi", "extra", "rogue"].map(name => {
     const mountpoint = join(dir, name); mkdirSync(mountpoint);
     return [name, { Name: name, Driver: "local", Options: {}, CreatedAt: "2026-01-01", Mountpoint: mountpoint }];
   }));
@@ -279,7 +279,7 @@ test("server defaults do not retarget assigned containers; reset restores startu
   } finally { peer.close(); }
 }, 15_000);
 
-test('four grant defaults are durable, detached, future-draft-only, and reset without revoking grants', async () => {
+test('four grant defaults are durable and live for future launches without persisting implicit volume grants', async () => {
   const f = await fixture(), directory = join(f.dir, 'config'); mkdirSync(directory);
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
   await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
@@ -288,14 +288,191 @@ test('four grant defaults are durable, detached, future-draft-only, and reset wi
   expect(group.fields.find(field => field.key === 'containers')!.itemDefaultsFrom).toMatchObject(Object.fromEntries(Object.keys(defaults).map(key => [key, key])));
   const copy = await f.client.request<any>('podman.defaults', {}); copy.readOnlyVolumes.push('not-saved');
   expect(await f.client.request<any>('podman.defaults', {})).toEqual(defaults);
-  // Raw API/agent callers still supply explicit grants; defaults never silently enlarge their authority.
-  const root = (await f.create()).result as AgentRecord;
+  // Operator defaults mount on future launches without becoming agent-persisted grants.
+  const created = await f.create(); expect(created.status).toBe('completed');
+  const root = created.result as AgentRecord;
   expect(root.settings.extensions?.podman).toMatchObject({ readOnlyDirs: [], readWriteDirs: [f.workspace], readOnlyVolumes: [], readWriteVolumes: [] });
-  await f.update({ readOnlyVolumes: [] }); expect(await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).toEqual(root);
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
+  const count = f.runs().length;
+  await f.update({ readOnlyVolumes: [] }); expect(f.runs()).toHaveLength(count);
+  expect(await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).toEqual(root);
+  const restarted = await f.mutate('agent.restart', { agentId: root.id }); expect(restarted.status).toBe('completed');
+  expect(f.runs().at(-1)).not.toContain('pi:/home/pi/.pi:ro,nocopy');
   await f.restart(); expect(await f.client.request<any>('podman.defaults', {})).toEqual({ ...defaults, readOnlyVolumes: [] });
   await f.update({}, Object.keys(defaults));
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
 }, 15_000);
+
+test('operator live volume mode overrides an opposite named-profile snapshot', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  const profile = { id: 'read-only-profile', name: 'Read only', image: 'test:v1', options: '', network: 'none',
+    containerUid: 1000, containerGid: 1000, env: [], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: ['pi'], readWriteVolumes: [] };
+  await f.update({ containers: [profile], readWriteVolumes: ['pi'] });
+  const group = await f.group();
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { profile: { id: profile.id, name: profile.name, revision: group.revision }, readWriteDirs: [f.workspace] } } } });
+  expect(created.status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:rw,nocopy');
+}, 15_000);
+
+test('client modify validates live volume defaults without persisting or restarting them', async () => {
+  const f = await fixture(); const directory = join(f.dir, 'config'); mkdirSync(directory);
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: directory });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyDirs: [directory] } } } });
+  expect(created.status).toBe('completed'); const root = created.result as AgentRecord;
+  await f.update({ readOnlyVolumes: ['pi'] });
+  const unchanged = await f.client.request<AgentRecord>('agent.get', { agentId: root.id });
+  const runsBefore = f.runs().length;
+  const rejected = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { readWriteDirs: [f.workspace], readOnlyDirs: [directory] } } } });
+  expect(rejected.status).toBe('failed'); expect(rejected.error?.code).toBe('INVALID_PARAMS');
+  expect(await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).toEqual(unchanged);
+  expect(f.runs()).toHaveLength(runsBefore);
+  await f.update({ readOnlyVolumes: ['extra'] });
+  const modified = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { readWriteDirs: [f.workspace], readOnlyDirs: [directory] } } } });
+  expect(modified.status).toBe('completed');
+  expect(f.runs()).toHaveLength(runsBefore);
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
+    .toMatchObject({ readOnlyVolumes: [], readWriteVolumes: [] });
+}, 20_000);
+
+test('registration preflight uses live registered mapping instead of pending restart-only mapping', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  const pending = await f.update({ readOnlyVolumes: ['pi', 'extra'],
+    volumes: { pi: { destination: '/home/pi/pi-after-restart', readOnly: false } } });
+  expect(pending.restartRequired).toContain('volumes');
+  const before = await f.group();
+  await expect(f.client.request('podman.volume.update', { name: 'extra', destination: '/home/pi/.pi/nested', expectedRevision: before.revision }))
+    .rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+  expect(((await f.group()).values.volumeRegistrations as any).extra.destination).toBe('/home/pi/extra');
+}, 15_000);
+
+test('registration edits preflight destinations against live defaults without active agents', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  await f.update({ readOnlyVolumes: ['pi'] });
+  const before = await f.group();
+  await expect(f.client.request('podman.volume.update', { name: 'extra', destination: '/home/pi/.pi/nested', expectedRevision: before.revision }))
+    .rejects.toMatchObject({ code: 'INVALID_PARAMS', message: expect.stringContaining('live default volume pi') });
+}, 15_000);
+
+test('live volume defaults are enforced on root and descendants without persisting implicit grants', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  await f.client.request('podman.volume.configure', { name: 'rogue', destination: '/home/pi/rogue' });
+  await f.update({ readOnlyVolumes: ['pi'], readWriteVolumes: ['extra'] });
+  const profiles = await f.client.request<any>('podman.profiles', {});
+  expect(profiles.profiles[0]).toMatchObject({ id: 'default', readOnlyVolumes: [], readWriteVolumes: [] });
+  const rootCreate = await f.create(); expect(rootCreate.status).toBe('completed');
+  const root = rootCreate.result as AgentRecord;
+  const makeRpc = (agent: AgentRecord) => {
+    const run = f.runs().find(args => args.includes(`ORG_AGENT_ID=${agent.id}`))!;
+    return new RpcClient(run.find(arg => arg.startsWith('ORG_SOCKET='))!.slice('ORG_SOCKET='.length));
+  };
+  const createSubagent = async (rpc: RpcClient, readWriteVolumes: string[] = []) => {
+    const response: any = await rpc.request('mcp.call', { name: 'create_subagent', arguments: {
+      settings: { harness: 'fixture', cwd: f.workspace }, readWriteDirs: [f.workspace], ...(readWriteVolumes.length && { readWriteVolumes }),
+    } });
+    return f.client.wait(JSON.parse(response.content[0].text));
+  };
+  const rootRpc = makeRpc(root);
+  let child: AgentRecord, grandchild: AgentRecord;
+  try {
+    // The RO default is not delegation authority for an RW extra request.
+    const denied = await createSubagent(rootRpc, ['pi']); expect(denied.error?.code).toBe('FORBIDDEN');
+    const childCreate = await createSubagent(rootRpc); expect(childCreate.status).toBe('completed');
+    child = childCreate.result as AgentRecord;
+  } finally { rootRpc.close(); }
+  const childRpc = makeRpc(child!);
+  try {
+    const runCount = f.runs().length;
+    const unauthorized = await createSubagent(childRpc, ['rogue']);
+    expect(unauthorized.error?.code).toBe('FORBIDDEN'); expect(f.runs()).toHaveLength(runCount);
+    const grandchildCreate = await createSubagent(childRpc); expect(grandchildCreate.status).toBe('completed');
+    grandchild = grandchildCreate.result as AgentRecord;
+  } finally { childRpc.close(); }
+  for (const agent of [root, child!, grandchild!]) {
+    const run = f.runs().find(args => args.includes(`ORG_AGENT_ID=${agent.id}`))!;
+    expect(run).toContain('pi:/home/pi/.pi:ro,nocopy');
+    expect(run).toContain('extra:/home/pi/extra:rw,nocopy');
+    expect(run.some(arg => arg.includes('rogue:/home/pi/rogue'))).toBe(false);
+    const record = await f.client.request<AgentRecord>('agent.get', { agentId: agent.id });
+    const podman = record.settings.extensions?.podman as Record<string, unknown>;
+    expect(podman.readOnlyVolumes).toEqual([]);
+    expect(podman.readWriteVolumes).toEqual([]);
+    expect(Object.hasOwn(podman, 'serverVolumeBaseline')).toBe(false);
+  }
+  expect(f.runs().every(run => !run.some(arg => arg.includes('ORG_VOLUME_DEFAULTS')))).toBe(true);
+  const beforeRemoval = f.runs().length;
+  await f.update({ readOnlyVolumes: [], readWriteVolumes: [] });
+  expect(f.runs()).toHaveLength(beforeRemoval);
+  expect((await f.mutate('agent.restart', { agentId: child!.id })).status).toBe('completed');
+  const afterRemoval = f.runs().at(-1)!;
+  expect(afterRemoval.some(arg => arg.includes('pi:/home/pi/.pi'))).toBe(false);
+  const childAfter = await f.client.request<AgentRecord>('agent.get', { agentId: child!.id });
+  const childPodman = childAfter.settings.extensions?.podman as Record<string, unknown>;
+  expect(childPodman.readOnlyVolumes).toEqual([]); expect(childPodman.readWriteVolumes).toEqual([]);
+}, 30_000);
+
+ test('trusted explicit volume extras survive removal of an identical live default', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  await f.update({ readWriteVolumes: ['extra'] });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readWriteVolumes: ['extra'] } } } });
+  expect(created.status).toBe('completed'); const agent = created.result as AgentRecord;
+  expect(f.runs().at(-1)).toContain('extra:/home/pi/extra:rw,nocopy');
+  await f.update({ readWriteVolumes: [] });
+  expect(f.runs()).toHaveLength(1);
+  expect((await f.mutate('agent.restart', { agentId: agent.id })).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('extra:/home/pi/extra:rw,nocopy');
+  const persisted = await f.client.request<AgentRecord>('agent.get', { agentId: agent.id });
+  expect((persisted.settings.extensions?.podman as any).readWriteVolumes).toEqual(['extra']);
+}, 15_000);
+
+test('live RW defaults do not supply delegation authority to persisted RO callers', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  const rootOp = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ['extra'] } } } });
+  expect(rootOp.status).toBe('completed'); const root = rootOp.result as AgentRecord;
+  const relay = (agent: AgentRecord) => {
+    const run = f.runs().find(args => args.includes(`ORG_AGENT_ID=${agent.id}`))!;
+    return new RpcClient(run.find(arg => arg.startsWith('ORG_SOCKET='))!.slice('ORG_SOCKET='.length));
+  };
+  const call = async (rpc: RpcClient, name: string, args: unknown) => {
+    const response: any = await rpc.request('mcp.call', { name, arguments: args });
+    return f.client.wait(JSON.parse(response.content[0].text));
+  };
+  const rootRpc = relay(root); let child: AgentRecord;
+  try {
+    const childOp = await call(rootRpc, 'create_subagent', { settings: { harness: 'fixture', cwd: f.workspace },
+      readWriteDirs: [f.workspace], readOnlyVolumes: ['extra'] });
+    expect(childOp.status).toBe('completed'); child = childOp.result as AgentRecord;
+  } finally { rootRpc.close(); }
+  const childRpc = relay(child!); let grandchild: AgentRecord;
+  try {
+    const grandchildOp = await call(childRpc, 'create_subagent', { settings: { harness: 'fixture', cwd: f.workspace },
+      readWriteDirs: [f.workspace], readOnlyVolumes: ['extra'] });
+    expect(grandchildOp.status).toBe('completed'); grandchild = grandchildOp.result as AgentRecord;
+  } finally { childRpc.close(); }
+  await f.update({ readWriteVolumes: ['extra'] });
+  const mutateRpc = relay(child!);
+  try {
+    const denied = await call(mutateRpc, 'modify_subagent', { agentId: grandchild!.id, readWriteVolumes: ['extra'] });
+    expect(denied.error?.code).toBe('FORBIDDEN');
+  } finally { mutateRpc.close(); }
+  await f.update({ readWriteVolumes: [] });
+  const persisted = await f.client.request<AgentRecord>('agent.get', { agentId: grandchild!.id });
+  expect((persisted.settings.extensions?.podman as any).readOnlyVolumes).toEqual(['extra']);
+  expect((persisted.settings.extensions?.podman as any).readWriteVolumes).toEqual([]);
+}, 20_000);
 
 test("restart-only paths and volume defaults persist over module defaults and stay effective until reopening", async () => {
   const f = await fixture();
