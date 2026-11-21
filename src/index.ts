@@ -181,7 +181,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const names = (await command(["ps", "--all", "--filter", `label=${label}`, "--format", "{{.Names}}"])).split("\n").filter(Boolean);
       if (names.length) await command(["rm", "--force", "--ignore", ...names]);
     });
-    async function normalized(settings: Settings, agent: Readonly<AgentRecord>, launch = false): Promise<Settings> {
+    async function normalized(settings: Settings, agent: Readonly<AgentRecord>, launch = false, liveConfig?: PodmanConfig): Promise<Settings> {
       const rawSelection = parseSettings(settings.extensions?.podman);
       const explicitContainerIntent = !!(rawSelection.profile || rawSelection.runtime || rawSelection.image || rawSelection.configGrants || rawSelection.readOnlyDirs.length || rawSelection.readWriteDirs.length || rawSelection.readOnlyVolumes.length || rawSelection.readWriteVolumes.length);
       const selection = rawSelection.executionEnvironment ? rawSelection : { ...rawSelection, executionEnvironment: agent.parentId === null && !explicitContainerIntent ? "host" as const : "container" as const };
@@ -241,7 +241,16 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         // Inherited paths need the same changed-symlink checks as local paths.
         if (cwd !== settings.cwd || !isDeepStrictEqual(value, input)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
       }
-      const effective = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      let effective = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      if (launch) {
+        const live = liveConfig ?? currentConfig();
+        const baseline = { readOnlyVolumes: live.readOnlyVolumes, readWriteVolumes: live.readWriteVolumes };
+        const names = new Set([...baseline.readOnlyVolumes, ...baseline.readWriteVolumes]);
+        effective = { ...effective,
+          readOnlyVolumes: [...new Set([...effective.readOnlyVolumes.filter(name => !names.has(name)), ...baseline.readOnlyVolumes])].sort(),
+          readWriteVolumes: [...new Set([...effective.readWriteVolumes.filter(name => !names.has(name)), ...baseline.readWriteVolumes])].sort(),
+        };
+      }
       protect(effective, protectedPaths);
       await volumes.validate(effective, volumeProtectedPaths());
       if (!permission(effective, cwd)) throw new ApiError("INVALID_PARAMS", "cwd must be covered by an explicit readOnlyDirs or readWriteDirs mount");
@@ -296,7 +305,13 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const callerHost = parseSettings(caller.settings.extensions?.podman).executionEnvironment === "host";
       const parentHost = parseSettings(parent.settings.extensions?.podman).executionEnvironment === "host";
       requireDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
-      requireVolumeDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
+      const liveDefaults = currentConfig();
+      const defaultVolumeNames = new Set([...liveDefaults.readOnlyVolumes, ...liveDefaults.readWriteVolumes]);
+      const delegated = { ...next,
+        readOnlyVolumes: next.readOnlyVolumes.filter(name => !defaultVolumeNames.has(name)),
+        readWriteVolumes: next.readWriteVolumes.filter(name => !defaultVolumeNames.has(name)),
+      };
+      requireVolumeDelegation(delegated, old, callerGrants, parentGrants, callerHost, parentHost);
       // Agents cannot revoke a grant while leaving a previously delegated child with greater rights.
       for (const child of context.agents.filter(a => !a.removedAt && a.parentId === context.agent.id)) {
         const grants = parseSettings(child.settings.extensions?.podman);
@@ -345,7 +360,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       if (parseSettings(context.agent.settings.extensions?.podman).executionEnvironment === "host") return;
       for (const path of [context.socketPath, await canonicalFuturePath(context.socketPath)])
         if (!protectedPaths.includes(path)) protectedPaths.push(path);
-      await normalized(context.agent.settings, context.agent, true);
+      await normalized(context.agent.settings, context.agent, true, config);
       const agent = context.agent;
       const key = agent.generation!;
       const slug = agent.name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/g, "") || "agent";
@@ -364,7 +379,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const config = launchConfigs.get(context);
       const resource = resources.get(context.agent.generation!);
       if (!config || !resource || context.executionEnvironment !== "container") throw new Error("Missing container launch preparation");
-      const settings = await normalized(context.agent.settings, context.agent, true);
+      const settings = await normalized(context.agent.settings, context.agent, true, config);
       if (spec.cwd !== undefined && await directory(spec.cwd) !== settings.cwd) throw new ApiError("FORBIDDEN", "Harness cwd differs from the permitted container cwd");
       const grants = parseSettings(settings.extensions?.podman);
       protect(grants, [...protectedPaths, dirname(resource.relay.path)]);
@@ -423,7 +438,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const reserved = new Set(["ORG_SOCKET", "ORG_TOKEN", "ORG_AGENT_ID"]);
       for (const name of new Set([...Object.keys(hostEnv), ...Object.keys(spec.env ?? {})]))
         if (!reserved.has(name) && spec.env?.[name] !== hostEnv[name]) throw new ApiError("FORBIDDEN", `Final Podman environment changed ${name}`);
-      await normalized(context.agent.settings, context.agent, true);
+      await normalized(context.agent.settings, context.agent, true, launchConfigs.get(context));
     });
     host.onEvent(async event => {
       if (!["agent.state", "agent.removed"].includes(event.type)) return;

@@ -79,7 +79,7 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
       { key: "env", label: "Environment variables", editor: "list", effect: "future-launch",
         description: "Environment variable NAMES permitted from trusted harness launch specs. Values come from that harness, not the host environment; the generation token is always removed." },
       ...profileFields.filter(field => ['readOnlyDirs', 'readWriteDirs', 'readOnlyVolumes', 'readWriteVolumes'].includes(field.key)).map(field => ({ ...field,
-        description: 'Seed new client-created agent drafts and new container configurations; review before saving. Does not change existing agents/configurations or agent-created child grants. Removing defaults never deletes volume data.' })),
+        description: 'Live operator-wide defaults mounted on every future container launch, including agent-created descendants; exact volume names are shared with every container. Defaults are not persisted as agent grants. RO/RW operator mode overrides collisions. Changing defaults does not restart running containers; next launch/restart uses current defaults. Removing defaults does not delete volume data.' })),
       { key: "volumes", label: "Legacy volume destination policy", editor: "object-map", effect: "restart", deprecated: true,
         description: 'Optional operator destination and read-only defaults; not default grants. Effective on server startup. Use the four RO/RW lists for new defaults.' },
       { key: "volumeRegistrations", label: "Client volume destination registrations", editor: "object-map", effect: "future-launch", deprecated: true,

@@ -279,7 +279,7 @@ test("server defaults do not retarget assigned containers; reset restores startu
   } finally { peer.close(); }
 }, 15_000);
 
-test('four grant defaults are durable, detached, future-draft-only, and reset without revoking grants', async () => {
+test('four grant defaults are durable and live for future launches without persisting implicit volume grants', async () => {
   const f = await fixture(), directory = join(f.dir, 'config'); mkdirSync(directory);
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
   await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
@@ -288,10 +288,16 @@ test('four grant defaults are durable, detached, future-draft-only, and reset wi
   expect(group.fields.find(field => field.key === 'containers')!.itemDefaultsFrom).toMatchObject(Object.fromEntries(Object.keys(defaults).map(key => [key, key])));
   const copy = await f.client.request<any>('podman.defaults', {}); copy.readOnlyVolumes.push('not-saved');
   expect(await f.client.request<any>('podman.defaults', {})).toEqual(defaults);
-  // Raw API/agent callers still supply explicit grants; defaults never silently enlarge their authority.
-  const root = (await f.create()).result as AgentRecord;
+  // Operator defaults mount on future launches without becoming agent-persisted grants.
+  const created = await f.create(); expect(created.status).toBe('completed');
+  const root = created.result as AgentRecord;
   expect(root.settings.extensions?.podman).toMatchObject({ readOnlyDirs: [], readWriteDirs: [f.workspace], readOnlyVolumes: [], readWriteVolumes: [] });
-  await f.update({ readOnlyVolumes: [] }); expect(await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).toEqual(root);
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
+  const count = f.runs().length;
+  await f.update({ readOnlyVolumes: [] }); expect(f.runs()).toHaveLength(count);
+  expect(await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).toEqual(root);
+  const restarted = await f.mutate('agent.restart', { agentId: root.id }); expect(restarted.status).toBe('completed');
+  expect(f.runs().at(-1)).not.toContain('pi:/home/pi/.pi:ro,nocopy');
   await f.restart(); expect(await f.client.request<any>('podman.defaults', {})).toEqual({ ...defaults, readOnlyVolumes: [] });
   await f.update({}, Object.keys(defaults));
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
