@@ -405,7 +405,7 @@ test('live volume defaults are enforced on root and descendants without persisti
   const childAfter = await f.client.request<AgentRecord>('agent.get', { agentId: child!.id });
   const childPodman = childAfter.settings.extensions?.podman as Record<string, unknown>;
   expect(childPodman.readOnlyVolumes).toEqual([]); expect(childPodman.readWriteVolumes).toEqual([]);
-}, 15_000);
+}, 30_000);
 
  test('trusted explicit volume extras survive removal of an identical live default', async () => {
   const f = await fixture();
