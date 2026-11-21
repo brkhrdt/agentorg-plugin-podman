@@ -336,8 +336,9 @@ test('live volume defaults are enforced on root and descendants without persisti
   const rootRpc = makeRpc(root);
   let child: AgentRecord, grandchild: AgentRecord;
   try {
-    // Attempting RW on the RO default must not turn into a persisted extra grant.
-    const childCreate = await createSubagent(rootRpc, ['pi']); expect(childCreate.status).toBe('completed');
+    // The RO default is not delegation authority for an RW extra request.
+    const denied = await createSubagent(rootRpc, ['pi']); expect(denied.error?.code).toBe('FORBIDDEN');
+    const childCreate = await createSubagent(rootRpc); expect(childCreate.status).toBe('completed');
     child = childCreate.result as AgentRecord;
   } finally { rootRpc.close(); }
   const childRpc = makeRpc(child!);
@@ -371,7 +372,23 @@ test('live volume defaults are enforced on root and descendants without persisti
   expect(childPodman.readOnlyVolumes).toEqual([]); expect(childPodman.readWriteVolumes).toEqual([]);
 }, 15_000);
 
- test('live RW defaults do not supply delegation authority to persisted RO callers', async () => {
+ test('trusted explicit volume extras survive removal of an identical live default', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  await f.update({ readWriteVolumes: ['extra'] });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readWriteVolumes: ['extra'] } } } });
+  expect(created.status).toBe('completed'); const agent = created.result as AgentRecord;
+  expect(f.runs().at(-1)).toContain('extra:/home/pi/extra:rw,nocopy');
+  await f.update({ readWriteVolumes: [] });
+  expect(f.runs()).toHaveLength(1);
+  expect((await f.mutate('agent.restart', { agentId: agent.id })).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('extra:/home/pi/extra:rw,nocopy');
+  const persisted = await f.client.request<AgentRecord>('agent.get', { agentId: agent.id });
+  expect((persisted.settings.extensions?.podman as any).readWriteVolumes).toEqual(['extra']);
+}, 15_000);
+
+test('live RW defaults do not supply delegation authority to persisted RO callers', async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
   const rootOp = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,

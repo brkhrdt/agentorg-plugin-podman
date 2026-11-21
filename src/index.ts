@@ -222,16 +222,6 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       }
       // Use the proposed settings, not the agent's previous configuration snapshot.
       const priorAssignment = parseSettings(agent.settings.extensions?.podman);
-      if (!launch) {
-        const live = liveConfig ?? currentConfig();
-        const defaults = new Set([...live.readOnlyVolumes, ...live.readWriteVolumes]);
-        const persisted = agents.find(record => record.id === agent.id);
-        const previouslyExplicit = new Set(persisted ? volumeNames(parseSettings(persisted.settings.extensions?.podman)) : []);
-        value = { ...value,
-          readOnlyVolumes: value.readOnlyVolumes.filter(name => !defaults.has(name) || previouslyExplicit.has(name)),
-          readWriteVolumes: value.readWriteVolumes.filter(name => !defaults.has(name) || previouslyExplicit.has(name)),
-        };
-      }
       const hasPriorAssignment = priorAssignment.executionEnvironment === "container" && priorAssignment.image !== undefined && priorAssignment.runtime !== undefined && priorAssignment.configGrants !== undefined;
       const selectedOptions = (profile: NonNullable<typeof value.profile>) => {
         const catalog = currentConfig();
