@@ -85,6 +85,14 @@ until it is explicitly reselected or changed through `podman.modify`.
   automatically copied to children.
 * Named volumes are separate grants (`readOnlyVolumes` / `readWriteVolumes`), never
   inferred from directories or cwd. See [Persistent harness volumes](#persistent-harness-volumes).
+* Operator volume defaults are a live server-wide mount baseline: exact names are
+  attached to every future container launch, including agent-created descendants,
+  without being persisted as agent grants. Operator RO/RW mode wins collisions.
+  Saving defaults does not restart containers; a subsequent explicit restart uses
+  current defaults. Removing a default removes it from the next launch unless the
+  agent independently retains an authorized explicit grant. **RW defaults expose
+  the same mutable volume contents to every container using that exact volume**; use
+  RO unless shared writes are intentionally required.
 * Trusted clients can grant an agent an external directory independently of its
   ancestors. That agent can subsequently delegate it to children. Client changes
   do not automatically propagate/revoke subtree grants.
@@ -137,6 +145,13 @@ are rejected by core, and relays are closed when the generation stops. The relay
 bounds records, outstanding requests, connections, and output buffering.
 
 ## TUI and image propagation
+
+Operator volume defaults are different from draft defaults: configured volume names
+are unioned into each future launch at the operator-selected mode, even for descendants.
+They are not saved in agent settings, and removing/changing a default affects only
+subsequent launches (never an automatic restart). Since RW defaults are global shared
+storage, every agent launched with that name can modify the same files; treat RW as
+an organization-wide trust decision.
 
 The TUI discovers `capabilities.plugins.podman` and adds a **Container** selector
 when configurations are available, plus `readOnlyDirs`, `readWriteDirs`,

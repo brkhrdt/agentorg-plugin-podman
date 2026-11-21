@@ -25,6 +25,20 @@ Implemented contract (revised to avoid a per-volume server/plugin allowlist):
 
 Optional operator plugin configuration supplies destination defaults and read-only policies, but is not an eligibility allowlist. Do not infer destinations from volume names. Volume identity is its exact Podman name: replacing a volume while retaining its name is accepted on the next launch. Client-managed mappings can be changed only by an explicit revision-fenced endpoint that preflights active grants and persists before changing the effective mapping. Operator mappings remain authoritative and locked. Existing `podman-volume-pins.json` files are unused and left untouched; no migration or cleanup occurs. A mapping lost by a prior process-local implementation cannot be reconstructed automatically.
 
+## Live operator volume defaults
+
+The server's `readOnlyVolumes` and `readWriteVolumes` settings are live launch
+baselines, not merely draft suggestions. Their exact volume names are mounted on
+every future container launch, including agent-created descendants. Operator mode
+wins any name collision with profile or agent grant snapshots, and the baseline is
+never written into agent settings. Updating defaults does not restart running
+containers; the next explicit launch/restart validates against current defaults.
+Removing a default removes that baseline mount on the next launch, while an
+independently persisted and authorized extra grant remains governed by ordinary
+delegation checks. RW defaults are a global shared-storage authorization: all
+containers mounting that named volume can mutate the same contents. Prefer RO
+unless organization-wide shared writes are intended.
+
 ## Authorization and delegation
 
 Use the same grant rules as directory delegation, independently for volumes:

@@ -324,7 +324,8 @@ test('live volume defaults are enforced on root and descendants without persisti
   const rootRpc = makeRpc(root);
   let child: AgentRecord, grandchild: AgentRecord;
   try {
-    const childCreate = await createSubagent(rootRpc); expect(childCreate.status).toBe('completed');
+    // Attempting RW on the RO default must not turn into a persisted extra grant.
+    const childCreate = await createSubagent(rootRpc, ['pi']); expect(childCreate.status).toBe('completed');
     child = childCreate.result as AgentRecord;
   } finally { rootRpc.close(); }
   const childRpc = makeRpc(child!);
@@ -347,6 +348,15 @@ test('live volume defaults are enforced on root and descendants without persisti
     expect(Object.hasOwn(podman, 'serverVolumeBaseline')).toBe(false);
   }
   expect(f.runs().every(run => !run.some(arg => arg.includes('ORG_VOLUME_DEFAULTS')))).toBe(true);
+  const beforeRemoval = f.runs().length;
+  await f.update({ readOnlyVolumes: [], readWriteVolumes: [] });
+  expect(f.runs()).toHaveLength(beforeRemoval);
+  expect((await f.mutate('agent.restart', { agentId: child!.id })).status).toBe('completed');
+  const afterRemoval = f.runs().at(-1)!;
+  expect(afterRemoval.some(arg => arg.includes('pi:/home/pi/.pi'))).toBe(false);
+  const childAfter = await f.client.request<AgentRecord>('agent.get', { agentId: child!.id });
+  const childPodman = childAfter.settings.extensions?.podman as Record<string, unknown>;
+  expect(childPodman.readOnlyVolumes).toEqual([]); expect(childPodman.readWriteVolumes).toEqual([]);
 }, 15_000);
 
  test("restart-only paths and volume defaults persist over module defaults and stay effective until reopening", async () => {

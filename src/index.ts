@@ -54,10 +54,15 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           for (const agent of agents.filter(a => !a.removedAt)) {
             const own = parseSettings(agent.settings.extensions?.podman);
             const grants = withConfiguredGrants(own, configuredGrants(agent, agents) ?? parseSettings({}));
-            if (!volumeNames(grants).includes(name)) continue;
-            if (roots(grants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
+            const defaultVolumes = { readOnlyVolumes: nextConfig.readOnlyVolumes, readWriteVolumes: nextConfig.readWriteVolumes };
+            const effectiveGrants = { ...grants,
+              readOnlyVolumes: [...new Set([...grants.readOnlyVolumes, ...defaultVolumes.readOnlyVolumes])],
+              readWriteVolumes: [...new Set([...grants.readWriteVolumes, ...defaultVolumes.readWriteVolumes])],
+            };
+            if (!volumeNames(effectiveGrants).includes(name)) continue;
+            if (roots(effectiveGrants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
               throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with a directory grant for agent ${agent.id}`);
-            for (const other of volumeNames(grants).filter(other => other !== name)) {
+            for (const other of volumeNames(effectiveGrants).filter(other => other !== name)) {
               const otherMapping = config.volumes[other] ?? nextConfig.volumes[other] ?? nextConfig.volumeRegistrations[other];
               if (otherMapping && (contains(otherMapping.destination, mapping.destination) || contains(mapping.destination, otherMapping.destination)))
                 throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with another granted volume for agent ${agent.id}`);
@@ -198,10 +203,25 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       if (!launch && !value.configGrants && value.profile) {
         const config = currentConfig();
         const selected = value.profile.id === "default" ? config : config.containers.find(item => item.id === value.profile!.id);
-        if (selected) value = { ...value, configGrants: grantDefaults(selected) };
+        if (selected) {
+          const grants = grantDefaults(selected);
+          // The synthetic default profile must not freeze live operator volume defaults.
+          value = { ...value, configGrants: value.profile.id === "default"
+            ? { ...grants, readOnlyVolumes: [], readWriteVolumes: [] } : grants };
+        }
       }
       // Use the proposed settings, not the agent's previous configuration snapshot.
       const priorAssignment = parseSettings(agent.settings.extensions?.podman);
+      if (!launch) {
+        const live = currentConfig();
+        const defaults = new Set([...live.readOnlyVolumes, ...live.readWriteVolumes]);
+        const persisted = agents.find(record => record.id === agent.id);
+        const previouslyExplicit = new Set(persisted ? volumeNames(parseSettings(persisted.settings.extensions?.podman)) : []);
+        value = { ...value,
+          readOnlyVolumes: value.readOnlyVolumes.filter(name => !defaults.has(name) || previouslyExplicit.has(name)),
+          readWriteVolumes: value.readWriteVolumes.filter(name => !defaults.has(name) || previouslyExplicit.has(name)),
+        };
+      }
       const hasPriorAssignment = priorAssignment.executionEnvironment === "container" && priorAssignment.image !== undefined && priorAssignment.runtime !== undefined && priorAssignment.configGrants !== undefined;
       const selectedOptions = (profile: NonNullable<typeof value.profile>) => {
         const catalog = currentConfig();
@@ -305,13 +325,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const callerHost = parseSettings(caller.settings.extensions?.podman).executionEnvironment === "host";
       const parentHost = parseSettings(parent.settings.extensions?.podman).executionEnvironment === "host";
       requireDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
-      const liveDefaults = currentConfig();
-      const defaultVolumeNames = new Set([...liveDefaults.readOnlyVolumes, ...liveDefaults.readWriteVolumes]);
-      const delegated = { ...next,
-        readOnlyVolumes: next.readOnlyVolumes.filter(name => !defaultVolumeNames.has(name)),
-        readWriteVolumes: next.readWriteVolumes.filter(name => !defaultVolumeNames.has(name)),
-      };
-      requireVolumeDelegation(delegated, old, callerGrants, parentGrants, callerHost, parentHost);
+      requireVolumeDelegation(next, old, callerGrants, parentGrants, callerHost, parentHost);
       // Agents cannot revoke a grant while leaving a previously delegated child with greater rights.
       for (const child of context.agents.filter(a => !a.removedAt && a.parentId === context.agent.id)) {
         const grants = parseSettings(child.settings.extensions?.podman);
