@@ -261,24 +261,19 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         // Inherited paths need the same changed-symlink checks as local paths.
         if (cwd !== settings.cwd || !isDeepStrictEqual(value, input)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
       }
-      let effective = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
-      if (launch) {
-        const live = liveConfig ?? currentConfig();
-        const baseline = { readOnlyVolumes: live.readOnlyVolumes, readWriteVolumes: live.readWriteVolumes };
-        const names = new Set([...baseline.readOnlyVolumes, ...baseline.readWriteVolumes]);
-        const roVolumes = [...new Set([...effective.readOnlyVolumes.filter(name => !names.has(name)), ...baseline.readOnlyVolumes])].sort();
-        const rwVolumes = [...new Set([...effective.readWriteVolumes.filter(name => !names.has(name)), ...baseline.readWriteVolumes])].sort();
-        if (roVolumes.length > 128 || rwVolumes.length > 128)
-          throw new ApiError("INVALID_PARAMS", "Effective live volume grants exceed the 128-volume per-mode limit");
-        effective = { ...effective,
-          readOnlyVolumes: roVolumes,
-          readWriteVolumes: rwVolumes,
-        };
-      }
+      const persisted = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      const live = liveConfig ?? currentConfig();
+      const baseline = { readOnlyVolumes: live.readOnlyVolumes, readWriteVolumes: live.readWriteVolumes };
+      const names = new Set([...baseline.readOnlyVolumes, ...baseline.readWriteVolumes]);
+      const roVolumes = [...new Set([...persisted.readOnlyVolumes.filter(name => !names.has(name)), ...baseline.readOnlyVolumes])].sort();
+      const rwVolumes = [...new Set([...persisted.readWriteVolumes.filter(name => !names.has(name)), ...baseline.readWriteVolumes])].sort();
+      if (roVolumes.length > 128 || rwVolumes.length > 128)
+        throw new ApiError("INVALID_PARAMS", "Effective live volume grants exceed the 128-volume per-mode limit");
+      const effective = { ...persisted, readOnlyVolumes: roVolumes, readWriteVolumes: rwVolumes };
       protect(effective, protectedPaths);
       await volumes.validate(effective, volumeProtectedPaths());
       if (!permission(effective, cwd)) throw new ApiError("INVALID_PARAMS", "cwd must be covered by an explicit readOnlyDirs or readWriteDirs mount");
-      return { ...settings, cwd, extensions: { ...settings.extensions, podman: effective } };
+      return { ...settings, cwd, extensions: { ...settings.extensions, podman: launch ? effective : persisted } };
     }
     host.beforeSettings(normalized);
     host.beforeMutation(async context => {

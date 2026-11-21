@@ -303,6 +303,41 @@ test('four grant defaults are durable and live for future launches without persi
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
 }, 15_000);
 
+test('operator live volume mode overrides an opposite named-profile snapshot', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  const profile = { id: 'read-only-profile', name: 'Read only', image: 'test:v1', options: '', network: 'none',
+    containerUid: 1000, containerGid: 1000, env: [], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: ['pi'], readWriteVolumes: [] };
+  await f.update({ containers: [profile], readWriteVolumes: ['pi'] });
+  const group = await f.group();
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { profile: { id: profile.id, name: profile.name, revision: group.revision }, readWriteDirs: [f.workspace] } } } });
+  expect(created.status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:rw,nocopy');
+}, 15_000);
+
+test('client modify validates live volume defaults without persisting or restarting them', async () => {
+  const f = await fixture(); const directory = join(f.dir, 'config'); mkdirSync(directory);
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: directory });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/pi/extra' });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyDirs: [directory] } } } });
+  expect(created.status).toBe('completed'); const root = created.result as AgentRecord;
+  await f.update({ readOnlyVolumes: ['pi'] });
+  const unchanged = await f.client.request<AgentRecord>('agent.get', { agentId: root.id });
+  const runsBefore = f.runs().length;
+  const rejected = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { readWriteDirs: [f.workspace], readOnlyDirs: [directory] } } } });
+  expect(rejected.status).toBe('failed'); expect(rejected.error?.code).toBe('INVALID_PARAMS');
+  expect(await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).toEqual(unchanged);
+  expect(f.runs()).toHaveLength(runsBefore);
+  await f.update({ readOnlyVolumes: ['extra'] });
+  const modified = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { readWriteDirs: [f.workspace], readOnlyDirs: [directory] } } } });
+  expect(modified.status).toBe('completed');
+  expect(f.runs()).toHaveLength(runsBefore);
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
+    .toMatchObject({ readOnlyVolumes: [], readWriteVolumes: [] });
+}, 20_000);
+
 test('registration edits preflight destinations against live defaults without active agents', async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
