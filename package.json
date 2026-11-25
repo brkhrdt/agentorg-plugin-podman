@@ -20,7 +20,7 @@
     "test:build:smoke": "vitest run tests/build-smoke.test.ts",
     "test:tui": "ORG_PODMAN_TUI_TEST=1 vitest run tests/settings-ui.test.ts"
   },
-  "peerDependencies": { "agent-organization": "^0.1.0" },
+  "peerDependencies": { "agent-organization": "0.1.0" },
   "dependencies": { "zod": "^4.3.6", "@modelcontextprotocol/sdk": "1.32.1" },
   "devDependencies": {
     "agent-organization": "file:../agentorg",
