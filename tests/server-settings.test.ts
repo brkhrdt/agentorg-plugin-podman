@@ -338,6 +338,26 @@ test('client modify validates live volume defaults without persisting or restart
     .toMatchObject({ readOnlyVolumes: [], readWriteVolumes: [] });
 }, 20_000);
 
+test('directoryExtras metadata round-trips but cannot create mounts without matching effective grants', async () => {
+  const f = await fixture();
+  const directoryExtras = { readOnlyDirs: [], readWriteDirs: [f.workspace] };
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], directoryExtras } } } });
+  expect(created.status, JSON.stringify(created.error)).toBe('completed');
+  const root = created.result as AgentRecord;
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
+    .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras });
+  const malformed = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
+    directoryExtras: { readOnlyDirs: 'not-an-array', readWriteDirs: [] }, readWriteDirs: [f.workspace],
+  } } } });
+  expect(malformed.status).toBe('failed'); expect(malformed.error?.code).toBe('INVALID_PARAMS');
+  const metadataOnly = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { directoryExtras: { readOnlyDirs: [f.dir], readWriteDirs: [] } } } } });
+  expect(metadataOnly.status).toBe('failed'); expect(metadataOnly.error?.code).toBe('INVALID_PARAMS');
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
+    .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras });
+});
+
 test('registration preflight uses live registered mapping instead of pending restart-only mapping', async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
