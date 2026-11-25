@@ -178,7 +178,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // Legacy startup hint only; mutable defaults are authoritative in server settings.
       defaultImage: config.defaultImage,
       endpoints: { modify: "podman.modify", volumes: "podman.volumes", configureVolume: "podman.volume.configure", updateVolume: "podman.volume.update", profiles: "podman.profiles", images: "podman.choices.images", defaults: "podman.defaults" }, imageScopes: ["node", "inherited", "all"],
-      readOnlyDirs: true, readWriteDirs: true, readOnlyVolumes: true, readWriteVolumes: true, isolatedContainers: true, hostExecution: { rootsOnly: true, defaultForNewRoot: true }, modelDiscovery: false,
+      readOnlyDirs: true, readWriteDirs: true, readOnlyVolumes: true, readWriteVolumes: true, directoryExtras: true, isolatedContainers: true, hostExecution: { rootsOnly: true, defaultForNewRoot: true }, modelDiscovery: false,
     });
     host.onInitialize(async () => {
       if (process.getuid?.() === 0) throw new Error("Podman plugin requires a non-root server user");
@@ -225,8 +225,14 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         }
       }
       // Use the proposed settings, not the agent's previous configuration snapshot.
-      const priorAssignment = parseSettings(agent.settings.extensions?.podman);
+      const priorAgent = agents.find(record => record.id === agent.id) ?? agent;
+      const priorAssignment = parseSettings(priorAgent.settings.extensions?.podman);
       const hasPriorAssignment = priorAssignment.executionEnvironment === "container" && priorAssignment.image !== undefined && priorAssignment.runtime !== undefined && priorAssignment.configGrants !== undefined;
+      const suppliedPodman = settings.extensions?.podman && typeof settings.extensions.podman === 'object' ? settings.extensions.podman as Record<string, unknown> : {};
+      value = { ...value,
+        ...(!Object.hasOwn(suppliedPodman, 'readOnlyDirs') && { readOnlyDirs: priorAssignment.readOnlyDirs }),
+        ...(!Object.hasOwn(suppliedPodman, 'readWriteDirs') && { readWriteDirs: priorAssignment.readWriteDirs }),
+      };
       const selectedOptions = (profile: NonNullable<typeof value.profile>) => {
         const catalog = currentConfig();
         if (profile.id === "default") return catalog.defaultOptions;
@@ -259,8 +265,13 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         }), options: optionsSnapshot },
         profile: input.profile ?? (hasPriorAssignment ? priorAssignment.profile : undefined),
         configGrants: input.configGrants ?? (hasPriorAssignment ? priorAssignment.configGrants : { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] }),
+        directoryExtras: input.directoryExtras ?? priorAssignment.directoryExtras,
       } : input;
       value = await normalize({ ...assigned, executionEnvironment: "container" }, base);
+      if (value.directoryExtras) value.directoryExtras = {
+        readOnlyDirs: value.directoryExtras.readOnlyDirs.filter(path => value!.readOnlyDirs.includes(path)),
+        readWriteDirs: value.directoryExtras.readWriteDirs.filter(path => value!.readWriteDirs.includes(path)),
+      };
       if (launch) {
         // Inherited paths need the same changed-symlink checks as local paths.
         if (cwd !== settings.cwd || !isDeepStrictEqual(value, input)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
@@ -289,6 +300,34 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           throw new ApiError("CONFLICT", "Container configuration changed or was removed; select it again before creating the agent");
       }
       const requestedPodman = (context.settingsPatch?.extensions as Record<string, unknown> | undefined)?.podman;
+      if (requestedPodman && typeof requestedPodman === 'object' && Object.hasOwn(requestedPodman, 'directoryExtras')) {
+        const requested = parseSettings(requestedPodman);
+        const effective = parseSettings(context.agent.settings.extensions?.podman);
+        for (const field of ['readOnlyDirs', 'readWriteDirs'] as const) {
+          const submitted = requestedPodman as Record<string, unknown>;
+          const candidates = Object.hasOwn(submitted, field) ? requested[field] : effective[field];
+          if (requested.directoryExtras?.[field].some(path => !candidates.includes(path)))
+            throw new ApiError('INVALID_PARAMS', `directoryExtras.${field} must also be present in effective ${field}`);
+        }
+      }
+      const reconcileDirectoryExtras = () => {
+        if (!context.previous || !requestedPodman || typeof requestedPodman !== 'object') return undefined;
+        const patch = requestedPodman as Record<string, unknown>;
+        const old = parseSettings(context.previous.settings.extensions?.podman);
+        const next = parseSettings(context.agent.settings.extensions?.podman);
+        const readOnlyDirs = Object.hasOwn(patch, 'readOnlyDirs') ? next.readOnlyDirs : old.readOnlyDirs;
+        const readWriteDirs = Object.hasOwn(patch, 'readWriteDirs') ? next.readWriteDirs : old.readWriteDirs;
+        const extras = Object.hasOwn(patch, 'directoryExtras') ? next.directoryExtras : old.directoryExtras;
+        if (!extras) return undefined;
+        const settings = structuredClone(context.agent.settings);
+        const podman = settings.extensions?.podman as Record<string, unknown>;
+        podman.readOnlyDirs = readOnlyDirs; podman.readWriteDirs = readWriteDirs;
+        podman.directoryExtras = {
+          readOnlyDirs: extras.readOnlyDirs.filter(path => readOnlyDirs.includes(path)),
+          readWriteDirs: extras.readWriteDirs.filter(path => readWriteDirs.includes(path)),
+        };
+        return { settings, apply: async () => {}, rollback: async () => {}, committed: async () => {} };
+      };
       const requestedOptions = requestedPodman && typeof requestedPodman === "object" ? (requestedPodman as any).runtime?.options : undefined;
       const nextSettings = parseSettings(context.agent.settings.extensions?.podman);
       const oldSettings = parseSettings(context.previous?.settings.extensions?.podman);
@@ -303,7 +342,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
             throw new ApiError("FORBIDDEN", "Podman run options must match the selected container configuration");
         }
       }
-      if (context.caller.kind !== "agent" || !["agent.create", "agent.modify"].includes(context.method)) return;
+      if (context.caller.kind !== "agent" || !["agent.create", "agent.modify"].includes(context.method)) return reconcileDirectoryExtras();
       const caller = context.agents.find(a => a.id === context.caller.id)!;
       const parent = context.agents.find(a => a.id === context.agent.parentId);
       if (!parent) throw new ApiError("FORBIDDEN", "Agent filesystem grants require a direct parent");
@@ -345,6 +384,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           if (permission(grants, path) <= permission(old, path) && permission(grants, path) > permission(next, path))
             throw new ApiError("FORBIDDEN", "Modify dependent child grants before reducing parent permissions");
       }
+      return reconcileDirectoryExtras();
     });
 
     for (const toolName of ["create_subagent", "modify_subagent"]) host.transformTool(toolName, tool => {

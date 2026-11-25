@@ -22,12 +22,18 @@ const grantFields = {
 };
 const uniqueVolumes = (settings: ContainerGrants) => new Set([...settings.readOnlyVolumes, ...settings.readWriteVolumes]).size === settings.readOnlyVolumes.length + settings.readWriteVolumes.length;
 const grantSetSchema = z.object(grantFields).strict().refine(uniqueVolumes, "Duplicate or conflicting container configuration volumes");
+const directoryExtrasSchema = z.object({
+  readOnlyDirs: z.array(z.string().min(1)).max(128),
+  readWriteDirs: z.array(z.string().min(1)).max(128),
+}).strict();
 export type ContainerGrants = z.infer<z.ZodObject<typeof grantFields>>;
 export const containerSettingsSchema = z.object({
   executionEnvironment: z.enum(["host", "container"]).optional(),
   profile: z.object({ id: z.string().min(1).max(128), name: z.string().min(1).max(128), revision: z.number().int().nonnegative() }).strict().optional(),
   /** Immutable mount set supplied by the selected/inherited container configuration. */
   configGrants: grantSetSchema.optional(),
+  /** Non-authoritative provenance for explicit per-agent directory grants. */
+  directoryExtras: directoryExtrasSchema.optional(),
   runtime: containerRuntimeSchema.optional(),
   image: z.string().min(1).refine(s => !s.startsWith("-") && !/\s|\0/.test(s), "Invalid image reference").nullable().optional(),
   /** Provenance of a locally frozen image snapshot; trusted-client propagation only. */
@@ -79,7 +85,10 @@ export async function normalize(value: unknown, base: string): Promise<Container
     if (readOnlyDirs.some(p => readWriteDirs.includes(p))) throw new ApiError("INVALID_PARAMS", "A directory cannot be both read-only and read/write");
     return { ...grants, readOnlyDirs, readWriteDirs };
   };
-  return { ...await directories(settings), ...(settings.configGrants && { configGrants: await directories(settings.configGrants) }) };
+  const normalized = await directories(settings);
+  const directoryExtras = settings.directoryExtras ? await directories({ ...settings.directoryExtras, readOnlyVolumes: [], readWriteVolumes: [] }) : undefined;
+  return { ...normalized, ...(settings.configGrants && { configGrants: await directories(settings.configGrants) }),
+    ...(directoryExtras && { directoryExtras: { readOnlyDirs: directoryExtras.readOnlyDirs, readWriteDirs: directoryExtras.readWriteDirs } }) };
 }
 /** Configuration mounts are mandatory; extra mounts must not weaken their permissions. */
 export function withConfiguredGrants(settings: ContainerSettings, config: ContainerGrants): ContainerSettings {

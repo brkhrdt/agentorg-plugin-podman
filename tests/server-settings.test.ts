@@ -84,6 +84,7 @@ test("Podman declares public server fields; validation/auth are authoritative an
   const snapshot: any = await f.client.request("organization.snapshot");
   expect(snapshot.capabilities.serverSettings.groups.find((g: any) => g.namespace === "podman").fields).toEqual(group.fields);
   expect(snapshot.capabilities.plugins.podman.serverSettingsNamespace).toBe("podman");
+  expect(snapshot.capabilities.plugins.podman.directoryExtras).toBe(true);
   group.values.env = ["MUTATED"]; expect((await f.group()).values.env).not.toEqual(["MUTATED"]);
   const commandCount = f.commands().length;
   const invalid = [
@@ -340,23 +341,52 @@ test('client modify validates live volume defaults without persisting or restart
 
 test('directoryExtras metadata round-trips but cannot create mounts without matching effective grants', async () => {
   const f = await fixture();
-  const directoryExtras = { readOnlyDirs: [], readWriteDirs: [f.workspace] };
+  const extraDir = join(f.dir, 'explicit-extra'); mkdirSync(extraDir);
+  const directoryExtras = { readOnlyDirs: [extraDir], readWriteDirs: [f.workspace] };
+  const configGrants = { readOnlyDirs: [], readWriteDirs: [f.workspace], readOnlyVolumes: [], readWriteVolumes: [] };
   const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
-    extensions: { podman: { readWriteDirs: [f.workspace], directoryExtras } } } });
+    extensions: { podman: { readOnlyDirs: [extraDir], readWriteDirs: [f.workspace], configGrants, directoryExtras } } } });
   expect(created.status, JSON.stringify(created.error)).toBe('completed');
   const root = created.result as AgentRecord;
+  expect(f.runs()[0]!.some(argument => argument.includes(extraDir))).toBe(true); // normalized directory grant reached launch mounts
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
     .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras });
+  const imageOnly = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { image: 'test:v2' } } } });
+  expect(imageOnly.status, JSON.stringify(imageOnly.error)).toBe('completed');
+  let persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  expect(persisted.directoryExtras, JSON.stringify(persisted)).toEqual(directoryExtras);
+  const piDestination = join(f.dir, 'pi-destination'); mkdirSync(piDestination);
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: piDestination });
+  const volumeOnly = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
+    image: 'test:v2', configGrants, readOnlyDirs: [extraDir], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'], directoryExtras,
+  } } } });
+  expect(volumeOnly.status, JSON.stringify(volumeOnly.error)).toBe('completed');
+  persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  expect(persisted.directoryExtras).toEqual(directoryExtras);
+  const removedMarker = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
+    readOnlyDirs: [], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'],
+  } } } });
+  expect(removedMarker.status).toBe('completed');
+  persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  expect(persisted.readOnlyDirs).not.toContain(extraDir);
+  expect(persisted.directoryExtras.readOnlyDirs).not.toContain(extraDir);
   const malformed = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
     directoryExtras: { readOnlyDirs: 'not-an-array', readWriteDirs: [] }, readWriteDirs: [f.workspace],
   } } } });
   expect(malformed.status).toBe('failed'); expect(malformed.error?.code).toBe('INVALID_PARAMS');
-  const metadataOnly = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
-    extensions: { podman: { directoryExtras: { readOnlyDirs: [f.dir], readWriteDirs: [] } } } } });
+  const metadataOnly = await f.mutate('agent.create', { parentId: root.id, settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], directoryExtras: { readOnlyDirs: [f.dir], readWriteDirs: [] } } } } });
   expect(metadataOnly.status).toBe('failed'); expect(metadataOnly.error?.code).toBe('INVALID_PARAMS');
+  const childResult = await f.mutate('agent.create', { parentId: root.id, settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace] } } } });
+  expect(childResult.status).toBe('completed');
+  const child = childResult.result as AgentRecord;
+  const childPodman = (await f.client.request<AgentRecord>('agent.get', { agentId: child.id })).settings.extensions?.podman as any;
+  expect(childPodman.readOnlyDirs).not.toContain(extraDir);
+  expect(childPodman.directoryExtras?.readOnlyDirs ?? []).not.toContain(extraDir);
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
-    .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras });
-});
+    .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras: { readOnlyDirs: [], readWriteDirs: [f.workspace] } });
+}, 20_000);
 
 test('registration preflight uses live registered mapping instead of pending restart-only mapping', async () => {
   const f = await fixture();
