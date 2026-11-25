@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "type": "module",
   "engines": { "node": ">=22.14.0" },
-  "files": ["dist/", "README.md"],
-  "exports": { ".": "./dist/index.js" },
+  "files": ["dist/index.js", "dist/agentorg-podman-mcp", "dist/agentorg-podman-exec", "dist/seed-volume.sh", "dist/seed-pi-config.mjs", "dist/types/**/*.d.ts", "README.md"],
+  "exports": { ".": { "types": "./dist/types/index.d.ts", "import": "./dist/index.js" } },
   "bin": {
     "agentorg-podman-mcp": "./dist/agentorg-podman-mcp",
     "agentorg-podman-exec": "./dist/agentorg-podman-exec"
@@ -12,13 +12,15 @@
   "scripts": {
     "check": "tsc --noEmit",
     "test": "vitest run",
-    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js && esbuild src/mcp.ts --bundle --platform=node --format=esm --banner:js=\"#!/usr/bin/env node\" --outfile=dist/agentorg-podman-mcp && esbuild src/entrypoint.ts --bundle --platform=node --format=esm --banner:js=\"#!/usr/bin/env node\" --outfile=dist/agentorg-podman-exec && cp examples/seed-volume.sh examples/seed-pi-config.mjs dist/ && chmod 755 dist/agentorg-podman-mcp dist/agentorg-podman-exec dist/seed-volume.sh",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js && esbuild src/mcp.ts --bundle --platform=node --format=esm --banner:js=\"#!/usr/bin/env node\" --outfile=dist/agentorg-podman-mcp && esbuild src/entrypoint.ts --bundle --platform=node --format=esm --banner:js=\"#!/usr/bin/env node\" --outfile=dist/agentorg-podman-exec && cp examples/seed-volume.sh examples/seed-pi-config.mjs dist/ && chmod 755 dist/agentorg-podman-mcp dist/agentorg-podman-exec dist/seed-volume.sh && tsc -p tsconfig.types.json",
     "prepack": "npm run build",
+    "build:types": "tsc -p tsconfig.types.json",
     "test:podman": "ORG_PODMAN_TEST=1 vitest run tests/podman.test.ts",
     "test:seed:podman": "ORG_PODMAN_SEED_TEST=1 vitest run tests/seed-volume.test.ts",
     "test:build:smoke": "vitest run tests/build-smoke.test.ts",
     "test:tui": "ORG_PODMAN_TUI_TEST=1 vitest run tests/settings-ui.test.ts"
   },
+  "peerDependencies": { "agent-organization": "^0.1.0" },
   "dependencies": { "zod": "^4.3.6", "@modelcontextprotocol/sdk": "1.32.1" },
   "devDependencies": {
     "agent-organization": "file:../agentorg",
