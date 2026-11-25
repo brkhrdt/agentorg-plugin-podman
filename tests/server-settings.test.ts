@@ -362,23 +362,36 @@ test('directoryExtras metadata round-trips but cannot create mounts without matc
   expect(f.runs()[0]!.some(argument => argument.includes(extraDir))).toBe(true); // normalized directory grant reached launch mounts
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
     .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras });
+  const wrongModeChild = await f.mutate('agent.create', { parentId: root.id, settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readOnlyDirs: [f.workspace], directoryExtras: { readOnlyDirs: [f.workspace], readWriteDirs: [] } } } } });
+  expect(wrongModeChild.status, JSON.stringify(wrongModeChild.error)).toBe('completed');
+  const wrongModeRecord = wrongModeChild.result as AgentRecord;
+  const wrongModeSaved = (await f.client.request<AgentRecord>('agent.get', { agentId: wrongModeRecord.id })).settings.extensions?.podman as any;
+  expect(wrongModeSaved.readOnlyDirs).not.toContain(f.workspace);
+  expect(wrongModeSaved.readWriteDirs).toContain(f.workspace);
+  expect(wrongModeSaved.directoryExtras).toEqual({ readOnlyDirs: [], readWriteDirs: [] });
+  expect(f.runs().at(-1)!.some(argument => argument.includes(f.workspace))).toBe(true);
   const partialModify = await f.client.request<any>('podman.modify', { agentId: root.id, expectedRevision: root.revision, imageScope: 'node',
     settings: { extensions: { podman: { image: 'test:v3' } } } });
   expect(partialModify.errors).toEqual([]);
   let persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
   expect(persisted).toMatchObject({ readOnlyDirs: [extraDir, hostDir], readWriteDirs: [f.workspace], directoryExtras });
-  const imageOnly = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { image: 'test:v2' } } } });
-  expect(imageOnly.status, JSON.stringify(imageOnly.error)).toBe('completed');
+  const clearedRo = await f.client.request<any>('podman.modify', { agentId: root.id,
+    expectedRevision: (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).revision, imageScope: 'node',
+    settings: { extensions: { podman: { image: 'test:v2', readOnlyDirs: [hostDir] } } } });
+  expect(clearedRo.errors).toEqual([]);
   persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
-  expect(persisted.directoryExtras, JSON.stringify(persisted)).toEqual(directoryExtras);
+  const directoryExtrasAfterClear = { readOnlyDirs: [hostDir], readWriteDirs: [f.workspace] };
+  expect(persisted).toMatchObject({ readOnlyDirs: [hostDir], readWriteDirs: [f.workspace], directoryExtras: directoryExtrasAfterClear });
+  expect(persisted.readOnlyDirs).not.toContain(extraDir);
   const piDestination = join(f.dir, 'pi-destination'); mkdirSync(piDestination);
   await f.client.request('podman.volume.configure', { name: 'pi', destination: piDestination });
   const volumeOnly = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
-    image: 'test:v2', configGrants, readOnlyDirs: [extraDir, hostDir], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'], directoryExtras,
+    image: 'test:v2', configGrants, readOnlyDirs: [hostDir], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'], directoryExtras: directoryExtrasAfterClear,
   } } } });
   expect(volumeOnly.status, JSON.stringify(volumeOnly.error)).toBe('completed');
   persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
-  expect(persisted.directoryExtras).toEqual(directoryExtras);
+  expect(persisted.directoryExtras).toEqual(directoryExtrasAfterClear);
   const removedMarker = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
     readOnlyDirs: [hostDir], readWriteDirs: [], readWriteVolumes: ['pi'],
   } } } });

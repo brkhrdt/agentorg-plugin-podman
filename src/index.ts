@@ -276,7 +276,11 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         // Inherited paths need the same changed-symlink checks as local paths.
         if (cwd !== settings.cwd || !isDeepStrictEqual(value, input)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
       }
-      const persisted = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      const mergedGrants = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
+      const persisted = mergedGrants.directoryExtras ? { ...mergedGrants, directoryExtras: {
+        readOnlyDirs: mergedGrants.directoryExtras.readOnlyDirs.filter(path => mergedGrants.readOnlyDirs.includes(path)),
+        readWriteDirs: mergedGrants.directoryExtras.readWriteDirs.filter(path => mergedGrants.readWriteDirs.includes(path)),
+      } } : mergedGrants;
       const live = liveConfig ?? currentConfig();
       const baseline = { readOnlyVolumes: live.readOnlyVolumes, readWriteVolumes: live.readWriteVolumes };
       const names = new Set([...baseline.readOnlyVolumes, ...baseline.readWriteVolumes]);
@@ -307,15 +311,11 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       if (requestedPodman && typeof requestedPodman === 'object' && (requestedPodman as Record<string, unknown>).directoryExtras !== undefined) {
         const requested = parseSettings(requestedPodman);
         if (!requested.directoryExtras) throw new ApiError('INVALID_PARAMS', 'directoryExtras must be a directory-only grant pair');
-        const effective = parseSettings(context.agent.settings.extensions?.podman);
-        const submitted = requestedPodman as Record<string, unknown>;
         const parent = context.agents.find(record => record.id === context.agent.parentId);
         const base = parent?.settings.cwd ?? process.cwd();
         const metadata = requested.directoryExtras!;
         const canonicalMetadata = await canonicalDirectoryLists(metadata.readOnlyDirs, metadata.readWriteDirs, base);
-        const canonicalEffective = await canonicalDirectoryLists(
-          Object.hasOwn(submitted, 'readOnlyDirs') ? requested.readOnlyDirs : effective.readOnlyDirs,
-          Object.hasOwn(submitted, 'readWriteDirs') ? requested.readWriteDirs : effective.readWriteDirs, base);
+        const canonicalEffective = await canonicalDirectoryLists(requested.readOnlyDirs, requested.readWriteDirs, base);
         for (const field of ['readOnlyDirs', 'readWriteDirs'] as const) {
           if (canonicalMetadata[field].some(path => !canonicalEffective[field].includes(path)))
             throw new ApiError('INVALID_PARAMS', `directoryExtras.${field} must also be present in effective ${field}`);
@@ -336,13 +336,12 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         const extras = Object.hasOwn(patch, 'directoryExtras') ? next.directoryExtras : old.directoryExtras;
         if (!extras) return undefined;
         const canonicalExtras = await canonicalDirectoryLists(extras.readOnlyDirs, extras.readWriteDirs, base);
+        const canonicalFinal = await canonicalDirectoryLists(next.readOnlyDirs, next.readWriteDirs, base);
         const settings = structuredClone(context.agent.settings);
         const podman = settings.extensions?.podman as Record<string, unknown>;
-        podman.readOnlyDirs = Object.hasOwn(patch, 'readOnlyDirs') ? next.readOnlyDirs : old.readOnlyDirs;
-        podman.readWriteDirs = Object.hasOwn(patch, 'readWriteDirs') ? next.readWriteDirs : old.readWriteDirs;
         podman.directoryExtras = {
-          readOnlyDirs: canonicalExtras.readOnlyDirs.filter(path => canonicalSubmitted.readOnlyDirs.includes(path)),
-          readWriteDirs: canonicalExtras.readWriteDirs.filter(path => canonicalSubmitted.readWriteDirs.includes(path)),
+          readOnlyDirs: canonicalExtras.readOnlyDirs.filter(path => canonicalSubmitted.readOnlyDirs.includes(path) && canonicalFinal.readOnlyDirs.includes(path)),
+          readWriteDirs: canonicalExtras.readWriteDirs.filter(path => canonicalSubmitted.readWriteDirs.includes(path) && canonicalFinal.readWriteDirs.includes(path)),
         };
         return { settings, apply: async () => {}, rollback: async () => {}, committed: async () => {} };
       };
@@ -621,7 +620,6 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const next = { ...parsed,
         ...(!Object.hasOwn(suppliedPodman, 'readOnlyDirs') && { readOnlyDirs: currentAssignment.readOnlyDirs }),
         ...(!Object.hasOwn(suppliedPodman, 'readWriteDirs') && { readWriteDirs: currentAssignment.readWriteDirs }),
-        ...(!Object.hasOwn(suppliedPodman, 'directoryExtras') && currentAssignment.directoryExtras && { directoryExtras: currentAssignment.directoryExtras }),
       };
       const operations: Operation[] = [];
       const errors: Array<{ agentId: string; message: string }> = [];
