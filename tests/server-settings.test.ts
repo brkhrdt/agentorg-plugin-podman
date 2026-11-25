@@ -342,34 +342,79 @@ test('client modify validates live volume defaults without persisting or restart
 test('directoryExtras metadata round-trips but cannot create mounts without matching effective grants', async () => {
   const f = await fixture();
   const extraDir = join(f.dir, 'explicit-extra'); mkdirSync(extraDir);
-  const directoryExtras = { readOnlyDirs: [extraDir], readWriteDirs: [f.workspace] };
+  const hostDir = join(f.dir, 'host-transition-extra'); mkdirSync(hostDir);
+  const defaults = (await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
+  const profileB: any = { ...defaults, id: 'profile-b', name: 'Profile B', image: 'test:v1', options: '', cwd: '', readWriteDirs: [f.workspace] };
+  const profileC: any = { ...profileB, id: 'profile-c', name: 'Profile C', readWriteDirs: [] };
+  const catalogSave = await f.update({ containers: [profileB, profileC] });
   const configGrants = { readOnlyDirs: [], readWriteDirs: [f.workspace], readOnlyVolumes: [], readWriteVolumes: [] };
+  const directoryExtras = { readOnlyDirs: [extraDir, hostDir], readWriteDirs: [f.workspace] };
+  const runtime = (profile: typeof profileB) => ({ network: profile.network, containerUid: profile.containerUid, containerGid: profile.containerGid, env: profile.env, options: profile.options });
+  const selection = (profile: typeof profileB, revision: number, extras = directoryExtras) => ({
+    image: profile.image, imageInherited: false, profile: { id: profile.id, name: profile.name, revision }, runtime: runtime(profile),
+    configGrants: profile.readWriteDirs.length ? configGrants : { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] },
+    readOnlyDirs: profile.id === profileB.id ? [extraDir, hostDir] : [], readWriteDirs: [f.workspace], directoryExtras: extras,
+  });
   const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
-    extensions: { podman: { readOnlyDirs: [extraDir], readWriteDirs: [f.workspace], configGrants, directoryExtras } } } });
+    extensions: { podman: selection(profileB, catalogSave.revision) } } });
   expect(created.status, JSON.stringify(created.error)).toBe('completed');
   const root = created.result as AgentRecord;
   expect(f.runs()[0]!.some(argument => argument.includes(extraDir))).toBe(true); // normalized directory grant reached launch mounts
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
     .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras });
+  const partialModify = await f.client.request<any>('podman.modify', { agentId: root.id, expectedRevision: root.revision, imageScope: 'node',
+    settings: { extensions: { podman: { image: 'test:v3' } } } });
+  expect(partialModify.errors).toEqual([]);
+  let persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  expect(persisted).toMatchObject({ readOnlyDirs: [extraDir, hostDir], readWriteDirs: [f.workspace], directoryExtras });
   const imageOnly = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { image: 'test:v2' } } } });
   expect(imageOnly.status, JSON.stringify(imageOnly.error)).toBe('completed');
-  let persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
   expect(persisted.directoryExtras, JSON.stringify(persisted)).toEqual(directoryExtras);
   const piDestination = join(f.dir, 'pi-destination'); mkdirSync(piDestination);
   await f.client.request('podman.volume.configure', { name: 'pi', destination: piDestination });
   const volumeOnly = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
-    image: 'test:v2', configGrants, readOnlyDirs: [extraDir], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'], directoryExtras,
+    image: 'test:v2', configGrants, readOnlyDirs: [extraDir, hostDir], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'], directoryExtras,
   } } } });
   expect(volumeOnly.status, JSON.stringify(volumeOnly.error)).toBe('completed');
   persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
   expect(persisted.directoryExtras).toEqual(directoryExtras);
   const removedMarker = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
-    readOnlyDirs: [], readWriteDirs: [f.workspace], readWriteVolumes: ['pi'],
+    readOnlyDirs: [hostDir], readWriteDirs: [], readWriteVolumes: ['pi'],
   } } } });
   expect(removedMarker.status).toBe('completed');
   persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
   expect(persisted.readOnlyDirs).not.toContain(extraDir);
+  expect(persisted.readOnlyDirs).toContain(hostDir);
+  expect(persisted.readWriteDirs).toContain(f.workspace); // mandatory Profile B default remains effective
   expect(persisted.directoryExtras.readOnlyDirs).not.toContain(extraDir);
+  expect(persisted.directoryExtras.readOnlyDirs).toContain(hostDir);
+  expect(persisted.directoryExtras.readWriteDirs).not.toContain(f.workspace);
+  const currentCatalog = await f.client.request<any>('podman.profiles', {});
+  const { directoryExtras: _priorExtras, ...profileCSwitch } = selection(profileC, currentCatalog.revision);
+  profileCSwitch.readOnlyDirs = [hostDir];
+  const switched = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: profileCSwitch } } });
+  expect(switched.status, JSON.stringify(switched.error)).toBe('completed');
+  persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  expect(persisted.profile.id).toBe(profileC.id);
+  expect(persisted.directoryExtras.readWriteDirs).not.toContain(f.workspace);
+  const canonicalChild = await f.mutate('agent.create', { parentId: root.id, settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], directoryExtras: { readOnlyDirs: [], readWriteDirs: ['.'] } } } } });
+  expect(canonicalChild.status, JSON.stringify(canonicalChild.error)).toBe('completed');
+  const canonicalChildRecord = canonicalChild.result as AgentRecord;
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: canonicalChildRecord.id })).settings.extensions?.podman)
+    .toMatchObject({ directoryExtras: { readOnlyDirs: [], readWriteDirs: [f.workspace] } });
+  expect((await f.mutate('agent.stop', { agentId: root.id })).status).toBe('completed');
+  const toHost = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: { executionEnvironment: 'host' } } } });
+  expect(toHost.status, JSON.stringify(toHost.error)).toBe('completed');
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
+    .toMatchObject({ executionEnvironment: 'host' });
+  const backToContainer = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman:
+    selection(profileC, currentCatalog.revision, { readOnlyDirs: [], readWriteDirs: [] }) } } });
+  expect(backToContainer.status, JSON.stringify(backToContainer.error)).toBe('completed');
+  persisted = (await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman as any;
+  expect(persisted.readOnlyDirs).not.toContain(hostDir);
+  expect(persisted.directoryExtras).toEqual({ readOnlyDirs: [], readWriteDirs: [] });
   const malformed = await f.mutate('agent.modify', { agentId: root.id, settings: { extensions: { podman: {
     directoryExtras: { readOnlyDirs: 'not-an-array', readWriteDirs: [] }, readWriteDirs: [f.workspace],
   } } } });
@@ -385,7 +430,7 @@ test('directoryExtras metadata round-trips but cannot create mounts without matc
   expect(childPodman.readOnlyDirs).not.toContain(extraDir);
   expect(childPodman.directoryExtras?.readOnlyDirs ?? []).not.toContain(extraDir);
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman)
-    .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras: { readOnlyDirs: [], readWriteDirs: [f.workspace] } });
+    .toMatchObject({ readWriteDirs: [f.workspace], directoryExtras: { readOnlyDirs: [], readWriteDirs: [] } });
 }, 20_000);
 
 test('registration preflight uses live registered mapping instead of pending restart-only mapping', async () => {

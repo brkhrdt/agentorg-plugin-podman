@@ -291,6 +291,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       return { ...settings, cwd, extensions: { ...settings.extensions, podman: launch ? effective : persisted } };
     }
     host.beforeSettings(normalized);
+    const canonicalDirectoryLists = async (readOnlyDirs: string[], readWriteDirs: string[], base: string) => {
+      const result = await normalize({ readOnlyDirs, readWriteDirs, readOnlyVolumes: [], readWriteVolumes: [] }, base);
+      return { readOnlyDirs: result.readOnlyDirs, readWriteDirs: result.readWriteDirs };
+    };
     host.beforeMutation(async context => {
       const selected = parseSettings(context.agent.settings.extensions?.podman).profile;
       const previous = parseSettings(context.previous?.settings.extensions?.podman).profile;
@@ -300,31 +304,45 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           throw new ApiError("CONFLICT", "Container configuration changed or was removed; select it again before creating the agent");
       }
       const requestedPodman = (context.settingsPatch?.extensions as Record<string, unknown> | undefined)?.podman;
-      if (requestedPodman && typeof requestedPodman === 'object' && Object.hasOwn(requestedPodman, 'directoryExtras')) {
+      if (requestedPodman && typeof requestedPodman === 'object' && (requestedPodman as Record<string, unknown>).directoryExtras !== undefined) {
         const requested = parseSettings(requestedPodman);
+        if (!requested.directoryExtras) throw new ApiError('INVALID_PARAMS', 'directoryExtras must be a directory-only grant pair');
         const effective = parseSettings(context.agent.settings.extensions?.podman);
+        const submitted = requestedPodman as Record<string, unknown>;
+        const parent = context.agents.find(record => record.id === context.agent.parentId);
+        const base = parent?.settings.cwd ?? process.cwd();
+        const metadata = requested.directoryExtras!;
+        const canonicalMetadata = await canonicalDirectoryLists(metadata.readOnlyDirs, metadata.readWriteDirs, base);
+        const canonicalEffective = await canonicalDirectoryLists(
+          Object.hasOwn(submitted, 'readOnlyDirs') ? requested.readOnlyDirs : effective.readOnlyDirs,
+          Object.hasOwn(submitted, 'readWriteDirs') ? requested.readWriteDirs : effective.readWriteDirs, base);
         for (const field of ['readOnlyDirs', 'readWriteDirs'] as const) {
-          const submitted = requestedPodman as Record<string, unknown>;
-          const candidates = Object.hasOwn(submitted, field) ? requested[field] : effective[field];
-          if (requested.directoryExtras?.[field].some(path => !candidates.includes(path)))
+          if (canonicalMetadata[field].some(path => !canonicalEffective[field].includes(path)))
             throw new ApiError('INVALID_PARAMS', `directoryExtras.${field} must also be present in effective ${field}`);
         }
       }
-      const reconcileDirectoryExtras = () => {
+      const reconcileDirectoryExtras = async () => {
         if (!context.previous || !requestedPodman || typeof requestedPodman !== 'object') return undefined;
         const patch = requestedPodman as Record<string, unknown>;
         const old = parseSettings(context.previous.settings.extensions?.podman);
         const next = parseSettings(context.agent.settings.extensions?.podman);
-        const readOnlyDirs = Object.hasOwn(patch, 'readOnlyDirs') ? next.readOnlyDirs : old.readOnlyDirs;
-        const readWriteDirs = Object.hasOwn(patch, 'readWriteDirs') ? next.readWriteDirs : old.readWriteDirs;
+        if (next.executionEnvironment === 'host') return undefined;
+        const parent = context.agents.find(record => record.id === context.agent.parentId);
+        const base = parent?.settings.cwd ?? process.cwd();
+        const submitted = parseSettings(patch);
+        const readOnlyDirs = Object.hasOwn(patch, 'readOnlyDirs') ? submitted.readOnlyDirs : old.readOnlyDirs;
+        const readWriteDirs = Object.hasOwn(patch, 'readWriteDirs') ? submitted.readWriteDirs : old.readWriteDirs;
+        const canonicalSubmitted = await canonicalDirectoryLists(readOnlyDirs, readWriteDirs, base);
         const extras = Object.hasOwn(patch, 'directoryExtras') ? next.directoryExtras : old.directoryExtras;
         if (!extras) return undefined;
+        const canonicalExtras = await canonicalDirectoryLists(extras.readOnlyDirs, extras.readWriteDirs, base);
         const settings = structuredClone(context.agent.settings);
         const podman = settings.extensions?.podman as Record<string, unknown>;
-        podman.readOnlyDirs = readOnlyDirs; podman.readWriteDirs = readWriteDirs;
+        podman.readOnlyDirs = Object.hasOwn(patch, 'readOnlyDirs') ? next.readOnlyDirs : old.readOnlyDirs;
+        podman.readWriteDirs = Object.hasOwn(patch, 'readWriteDirs') ? next.readWriteDirs : old.readWriteDirs;
         podman.directoryExtras = {
-          readOnlyDirs: extras.readOnlyDirs.filter(path => readOnlyDirs.includes(path)),
-          readWriteDirs: extras.readWriteDirs.filter(path => readWriteDirs.includes(path)),
+          readOnlyDirs: canonicalExtras.readOnlyDirs.filter(path => canonicalSubmitted.readOnlyDirs.includes(path)),
+          readWriteDirs: canonicalExtras.readWriteDirs.filter(path => canonicalSubmitted.readWriteDirs.includes(path)),
         };
         return { settings, apply: async () => {}, rollback: async () => {}, committed: async () => {} };
       };
@@ -596,8 +614,15 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       if (!agent) throw new ApiError("NOT_FOUND", "Agent not found");
       if (agent.revision !== p.expectedRevision) throw new ApiError("CONFLICT", "Stale agent revision");
       const extensions = p.settings.extensions as Record<string, unknown> | undefined;
-      const next = parseSettings(extensions?.podman);
       if (!extensions || !Object.hasOwn(extensions, "podman")) throw new ApiError("INVALID_PARAMS", "Supply the complete settings.extensions.podman value");
+      const suppliedPodman = extensions.podman as Record<string, unknown>;
+      const parsed = parseSettings(suppliedPodman);
+      const currentAssignment = parseSettings(agent.settings.extensions?.podman);
+      const next = { ...parsed,
+        ...(!Object.hasOwn(suppliedPodman, 'readOnlyDirs') && { readOnlyDirs: currentAssignment.readOnlyDirs }),
+        ...(!Object.hasOwn(suppliedPodman, 'readWriteDirs') && { readWriteDirs: currentAssignment.readWriteDirs }),
+        ...(!Object.hasOwn(suppliedPodman, 'directoryExtras') && currentAssignment.directoryExtras && { directoryExtras: currentAssignment.directoryExtras }),
+      };
       const operations: Operation[] = [];
       const errors: Array<{ agentId: string; message: string }> = [];
       async function mutate(target: Readonly<AgentRecord>, patch: Record<string, unknown>) {
@@ -606,7 +631,6 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         operations.push(op);
         if (op.status !== "completed") throw new Error(op.error?.message ?? `Mutation ${op.status}`);
       }
-      const currentAssignment = parseSettings(agent.settings.extensions?.podman);
       if (next.image !== currentAssignment.image || !isDeepStrictEqual(next.profile, currentAssignment.profile)) next.imageInherited = false;
       const proposed = { ...agent, settings: { ...agent.settings, extensions: { ...agent.settings.extensions, podman: next } } };
       const newImage = effectiveImage(proposed, agents, fallbackImage);
