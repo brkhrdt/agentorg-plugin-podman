@@ -61,6 +61,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
             ];
             for (const baseline of baselineProfiles) {
               const baselineNames = new Set(baseline.volumes);
+              if (baseline.name !== 'Default' && !baselineNames.has(name)) continue;
               const candidate = volumeMapping(name, baseline.assignments) ?? newMapping;
               for (const baselineName of baselineNames) {
                 if (baselineName === name) continue;
