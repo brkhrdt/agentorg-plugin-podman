@@ -1,7 +1,7 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OrganizationServer } from "../../agentorg/src/server.ts";
@@ -48,6 +48,59 @@ async function podmanProfileMoveCount(client: OrganizationClient, from: string, 
   if (start < 0 || end < 0) throw new Error(`Podman profile item fields are missing ${from} or ${to}`);
   return end - start;
 }
+test('fake Podman exposes the shared destination matrix across Default and named profiles', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'podman-profile-destination-matrix-'));
+  const workspace = join(dir, 'workspace'), volume = join(dir, 'volume'); mkdirSync(workspace); mkdirSync(volume);
+  const volumeFile = join(dir, 'volumes.json'), imageFile = join(dir, 'images.json'), log = join(dir, 'commands.jsonl'), executable = join(dir, 'podman');
+  const volumeRecord = { Name: 'pi', Driver: 'local', Options: {}, CreatedAt: '2026-01-01', Mountpoint: volume };
+  writeFileSync(volumeFile, JSON.stringify({ pi: volumeRecord }));
+  writeFileSync(join(volume, 'sentinel'), 'unchanged');
+  const originalIdentity = statSync(volume);
+  writeFileSync(imageFile, JSON.stringify({ 'test:v1': 'a'.repeat(64) }));
+  writeFileSync(executable, `#!/bin/sh\nexport FAKE_PODMAN_LOG='${log}'\nexport FAKE_PODMAN_IMAGES='${imageFile}'\nexport FAKE_PODMAN_VOLUMES='${volumeFile}'\nexec '${process.execPath}' '${join(dirname(fileURLToPath(import.meta.url)), 'fixtures/podman.mjs')}' "$@"\n`); chmodSync(executable, 0o700);
+  const harness: ServerPlugin = { apiVersion: 1, name: 'fixture', setup(host) { host.registerHarness({ name: 'fixture', launch: ({ agent }) => ({ command: 'fixture', args: [], cwd: agent.settings.cwd }) }); } };
+  let server: OrganizationServer | undefined, client: OrganizationClient | undefined;
+  try {
+    const dataDir = join(dir, 'data');
+    server = await OrganizationServer.start({ dataDir, socketPath: join(dataDir, 'server.sock'), plugins: [harness, createPodmanPlugin({ podmanExecutable: executable, defaultImage: 'test:v1' })], limits: { startTimeoutMs: 3000, stopTimeoutMs: 1000, killTimeoutMs: 100 } });
+    client = await OrganizationClient.connect(server.organization.socketPath);
+    await client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+    const group = () => client!.request<ServerSettingsView>('organization.settings.get', { namespace: 'podman' });
+    const defaults = (await group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
+    const profile = (id: string, name: string) => ({ ...defaults, id, name, image: 'test:v1', cwd: workspace, readOnlyVolumes: ['pi'], readWriteVolumes: [] });
+    await client.request<ServerSettingsView>('organization.settings.update', { namespace: 'podman', expectedRevision: (await group()).revision, patch: { containers: [profile('a', 'A'), profile('b', 'B')] } });
+    const launch = async (id?: string, parentId?: string) => {
+      const selected = id ? { profile: { id, name: id.toUpperCase(), revision: (await group()).revision } } : {};
+      const result = await client!.request<any>('agent.create', { parentId: parentId ?? null, settings: { harness: 'fixture', cwd: workspace,
+        extensions: { podman: { readWriteDirs: [workspace], readOnlyVolumes: ['pi'], ...selected } } } });
+      const op = await client!.wait(result); expect(op.status, JSON.stringify(op.error)).toBe('completed'); return (op.result as AgentRecord).id;
+    };
+    const ids = [await launch()];
+    const changeDestination = async (destination: string) => {
+      const current = await group();
+      await client!.request('podman.volume.update', { name: 'pi', destination, expectedRevision: current.revision });
+    };
+    await changeDestination('/home/podman/.pi');
+    await changeDestination('/home/fixture/.pi');
+    ids.push(await launch('default', ids[0]), await launch('a', ids[0]), await launch('b', ids[0]));
+    const runs = readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]).filter(args => args[0] === 'run').slice(1);
+    const mounted = runs.map(args => args.filter(arg => arg.startsWith('pi:/')));
+    expect(mounted).toEqual([
+      ['pi:/home/pi/.pi:ro,nocopy'],
+      ['pi:/home/podman/.pi:ro,nocopy'],
+      ['pi:/home/fixture/.pi:ro,nocopy'],
+    ]);
+    const inspected = JSON.parse(readFileSync(volumeFile, 'utf8')).pi;
+    expect(inspected).toMatchObject(volumeRecord);
+    expect(inspected.Mountpoint).toBe(volume);
+    const finalIdentity = statSync(inspected.Mountpoint);
+    expect(finalIdentity.dev).toBe(originalIdentity.dev); expect(finalIdentity.ino).toBe(originalIdentity.ino);
+    expect(readFileSync(join(volume, 'sentinel'), 'utf8')).toBe('unchanged');
+    expect(readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]).some(args => args[0] === 'volume' && ['rm', 'create'].includes(args[1]!))).toBe(false);
+    expect(ids).toHaveLength(4);
+  } finally { client?.close(); await server?.close(); rmSync(dir, { recursive: true, force: true }); }
+}, 30_000);
+
 test.skipIf(process.env.ORG_PODMAN_TUI_TEST !== "1")("real TUI creates a named configuration with discovered image/volume choices, then selects it to create an isolated agent", async () => {
   const { terminalClient } = await loadTerminalClient();
   const dir = mkdtempSync(join(tmpdir(), 'podman-profile-ui-'));
