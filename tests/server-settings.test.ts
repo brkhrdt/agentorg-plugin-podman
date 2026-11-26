@@ -339,6 +339,40 @@ test('client modify validates live volume defaults without persisting or restart
     .toMatchObject({ readOnlyVolumes: [], readWriteVolumes: [] });
 }, 20_000);
 
+test('removing a deleted directory grant without metadata prunes stale provenance', async () => {
+  const f = await fixture();
+  const extraDir = join(f.dir, 'deleted-extra'); mkdirSync(extraDir);
+  const configDir = join(f.dir, 'config-mount'); mkdirSync(configDir);
+  const defaults = (await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
+  const profile: any = { ...defaults, id: 'profile-config', name: 'Configured', image: 'test:v1', options: '', cwd: '', readWriteDirs: [configDir] };
+  const catalog = await f.update({ containers: [profile] });
+  const created = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace, extensions: { podman: {
+    profile: { id: profile.id, name: profile.name, revision: catalog.revision }, image: profile.image,
+    runtime: { network: profile.network, containerUid: profile.containerUid, containerGid: profile.containerGid, env: profile.env, options: profile.options },
+    configGrants: { readOnlyDirs: [], readWriteDirs: [configDir], readOnlyVolumes: [], readWriteVolumes: [] },
+    readOnlyDirs: [extraDir], readWriteDirs: [f.workspace], directoryExtras: { readOnlyDirs: [extraDir], readWriteDirs: [] },
+  } } } });
+  expect(created.status, JSON.stringify(created.error)).toBe('completed');
+  const agent = created.result as AgentRecord;
+  expect((await f.mutate('agent.stop', { agentId: agent.id })).status).toBe('completed');
+  rmSync(extraDir, { recursive: true, force: true });
+  const modified = await f.mutate('agent.modify', { agentId: agent.id, settings: { extensions: { podman: {
+    readOnlyDirs: [], readWriteDirs: [f.workspace],
+  } } } });
+  expect(modified.status, JSON.stringify(modified.error)).toBe('completed');
+  const saved = (await f.client.request<AgentRecord>('agent.get', { agentId: agent.id })).settings.extensions?.podman as any;
+  expect(saved.readOnlyDirs).toEqual([]);
+  expect(saved.readWriteDirs).toEqual([configDir, f.workspace].sort());
+  expect(saved.directoryExtras).toEqual({ readOnlyDirs: [], readWriteDirs: [] });
+  expect((await f.mutate('agent.restart', { agentId: agent.id })).status).toBe('completed');
+  const mounts: string[] = [];
+  const run = f.runs().at(-1)!;
+  for (let i = 0; i < run.length - 1; i++) if (run[i] === '--mount') mounts.push(run[i + 1]!);
+  expect(mounts.some(mount => mount.includes(extraDir))).toBe(false);
+  expect(mounts.some(mount => mount.includes(f.workspace))).toBe(true);
+  expect(mounts.some(mount => mount.includes(configDir))).toBe(true);
+});
+
 test('directoryExtras metadata round-trips but cannot create mounts without matching effective grants', async () => {
   const f = await fixture();
   const extraDir = join(f.dir, 'explicit-extra'); mkdirSync(extraDir);

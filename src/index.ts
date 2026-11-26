@@ -200,6 +200,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const names = (await command(["ps", "--all", "--filter", `label=${label}`, "--format", "{{.Names}}"])).split("\n").filter(Boolean);
       if (names.length) await command(["rm", "--force", "--ignore", ...names]);
     });
+    const canonicalDirectoryExtras = async (extras: NonNullable<ReturnType<typeof parseSettings>['directoryExtras']>, base: string) => {
+      const canonical = async (paths: string[]) => [...new Set(await Promise.all(paths.map(path => canonicalFuturePath(hostPath(path, base)))))].sort();
+      return { readOnlyDirs: await canonical(extras.readOnlyDirs), readWriteDirs: await canonical(extras.readWriteDirs) };
+    };
     async function normalized(settings: Settings, agent: Readonly<AgentRecord>, launch = false, liveConfig?: PodmanConfig): Promise<Settings> {
       const rawSelection = parseSettings(settings.extensions?.podman);
       const explicitContainerIntent = !!(rawSelection.profile || rawSelection.runtime || rawSelection.image || rawSelection.configGrants || rawSelection.readOnlyDirs.length || rawSelection.readWriteDirs.length || rawSelection.readOnlyVolumes.length || rawSelection.readWriteVolumes.length);
@@ -267,14 +271,21 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         configGrants: input.configGrants ?? (hasPriorAssignment ? priorAssignment.configGrants : { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] }),
         directoryExtras: input.directoryExtras ?? priorAssignment.directoryExtras,
       } : input;
-      value = await normalize({ ...assigned, executionEnvironment: "container" }, base);
-      if (value.directoryExtras) value.directoryExtras = {
-        readOnlyDirs: value.directoryExtras.readOnlyDirs.filter(path => value!.readOnlyDirs.includes(path)),
-        readWriteDirs: value.directoryExtras.readWriteDirs.filter(path => value!.readWriteDirs.includes(path)),
-      };
+      const provenance = assigned.directoryExtras;
+      const { directoryExtras: _untrustedProvenance, ...assignedGrants } = assigned;
+      value = await normalize({ ...assignedGrants, executionEnvironment: "container" }, base);
+      if (provenance) {
+        const canonicalProvenance = await canonicalDirectoryExtras(provenance, base);
+        value.directoryExtras = {
+          readOnlyDirs: canonicalProvenance.readOnlyDirs.filter(path => value!.readOnlyDirs.includes(path)),
+          readWriteDirs: canonicalProvenance.readWriteDirs.filter(path => value!.readWriteDirs.includes(path)),
+        };
+      }
       if (launch) {
         // Inherited paths need the same changed-symlink checks as local paths.
-        if (cwd !== settings.cwd || !isDeepStrictEqual(value, input)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
+        const { directoryExtras: _valueExtras, ...validatedValue } = value;
+        const { directoryExtras: _inputExtras, ...validatedInput } = input;
+        if (cwd !== settings.cwd || !isDeepStrictEqual(validatedValue, validatedInput)) throw new ApiError("FORBIDDEN", "Persisted mount/cwd paths changed; update settings through a trusted client");
       }
       const mergedGrants = value.configGrants ? withConfiguredGrants(value, value.configGrants) : value;
       const persisted = mergedGrants.directoryExtras ? { ...mergedGrants, directoryExtras: {
@@ -335,7 +346,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         const canonicalSubmitted = await canonicalDirectoryLists(readOnlyDirs, readWriteDirs, base);
         const extras = Object.hasOwn(patch, 'directoryExtras') ? next.directoryExtras : old.directoryExtras;
         if (!extras) return undefined;
-        const canonicalExtras = await canonicalDirectoryLists(extras.readOnlyDirs, extras.readWriteDirs, base);
+        const canonicalExtras = await canonicalDirectoryExtras(extras, base);
         const canonicalFinal = await canonicalDirectoryLists(next.readOnlyDirs, next.readWriteDirs, base);
         const settings = structuredClone(context.agent.settings);
         const podman = settings.extensions?.podman as Record<string, unknown>;
