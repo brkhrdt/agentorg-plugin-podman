@@ -364,6 +364,15 @@ test('removing a deleted directory grant without metadata prunes stale provenanc
   expect(saved.readOnlyDirs).toEqual([]);
   expect(saved.readWriteDirs).toEqual([configDir, f.workspace].sort());
   expect(saved.directoryExtras).toEqual({ readOnlyDirs: [], readWriteDirs: [] });
+  const beforeInvalidMetadata = await f.client.request<AgentRecord>('agent.get', { agentId: agent.id });
+  const invalidMetadata = await f.mutate('agent.modify', { agentId: agent.id, settings: { extensions: { podman: {
+    directoryExtras: { readOnlyDirs: [extraDir], readWriteDirs: [] },
+  } } } });
+  expect(invalidMetadata.status).toBe('failed');
+  expect(invalidMetadata.error?.code).toBe('INVALID_PARAMS');
+  const afterInvalidMetadata = await f.client.request<AgentRecord>('agent.get', { agentId: agent.id });
+  expect(afterInvalidMetadata.revision).toBe(beforeInvalidMetadata.revision);
+  expect(afterInvalidMetadata.settings).toEqual(beforeInvalidMetadata.settings);
   expect((await f.mutate('agent.restart', { agentId: agent.id })).status).toBe('completed');
   const mounts: string[] = [];
   const run = f.runs().at(-1)!;
