@@ -111,7 +111,8 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
     validate: value => validateConfig(value),
     migrate(overrides, fromVersion) {
       if (![1, 2, 3, 4, 5, 6].includes(fromVersion)) throw new Error("Unsupported Podman settings version");
-      return { ...overrides, volumeRegistrations: overrides.volumeRegistrations ?? {}, defaultVolumeDestinations: overrides.defaultVolumeDestinations ?? {},
+      return { ...overrides, volumeRegistrations: overrides.volumeRegistrations ?? {},
+        ...(overrides.defaultVolumeDestinations === undefined ? {} : { defaultVolumeDestinations: overrides.defaultVolumeDestinations }),
         containers: Array.isArray(overrides.containers) ? overrides.containers.map((item: any) => ({ volumeDestinations: {}, ...item, options: item.options === undefined ? DEFAULT_OPTIONS : item.options })) : overrides.containers,
       };
     },

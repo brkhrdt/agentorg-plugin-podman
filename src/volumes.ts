@@ -12,8 +12,15 @@ export const volumeConfigSchema = z.record(volumeNameSchema, z.object({
   description: z.string().max(256).optional(),
   readOnly: z.boolean().default(false),
 }).strict()).default({});
-type VolumeConfig = z.output<typeof volumeConfigSchema>;
+export type VolumeConfig = z.output<typeof volumeConfigSchema>;
 type Mapping = VolumeConfig[string];
+
+export function resolveVolumeMapping(name: string, operator: VolumeConfig, registrations: VolumeConfig, assignments: Record<string, string> = {}): Mapping | undefined {
+  if (Object.hasOwn(operator, name)) return operator[name];
+  const registration = Object.hasOwn(registrations, name) ? registrations[name] : undefined;
+  if (Object.hasOwn(assignments, name)) return { ...(registration ?? { readOnly: false }), destination: assignments[name]! };
+  return registration;
+}
 export interface VolumeChoice { name: string; destination?: string; description?: string; readOnly: boolean; locked?: string }
 interface Identity { dev: string; ino: string }
 export interface VolumeMount { argument: string; identity: MountIdentity & { readOnly: boolean } }
@@ -37,10 +44,9 @@ export class Volumes {
     private persist?: (name: string, mapping: Mapping, expectedRevision?: number) => Promise<void>) {
     for (const entry of Object.values(config)) validateVolumeDestination(entry.destination);
   }
+  private registrationConfig(): VolumeConfig { return { ...this.persisted(), ...Object.fromEntries(this.registrations) }; }
   private mapping(name: string): Mapping | undefined {
-    if (Object.hasOwn(this.config, name)) return { ...this.config[name]! };
-    const registration = this.registrations.get(name) ?? this.persisted()[name];
-    return registration && { ...registration };
+    return resolveVolumeMapping(name, this.config, this.registrationConfig());
   }
   private async inspect(name: string): Promise<Identity> {
     if (!volumeNameSchema.safeParse(name).success) throw new ApiError("INVALID_PARAMS", "Invalid volume name");
@@ -94,11 +100,9 @@ export class Volumes {
   async validate(settings: ContainerSettings, protectedPaths: string[], overrides: VolumeDestinations = {}): Promise<VolumeMount[]> {
     const result: VolumeMount[] = [];
     const destinations: string[] = [];
+    const registrations = this.registrationConfig();
     for (const name of volumeNames(settings)) {
-      const policy = Object.hasOwn(this.config, name) ? this.config[name] : undefined;
-      const legacy = this.registrations.get(name) ?? this.persisted()[name];
-      const override = overrides[name];
-      const entry = policy ?? (override ? { ...(legacy ?? { readOnly: false }), destination: override } : legacy);
+      const entry = resolveVolumeMapping(name, this.config, registrations, overrides);
       if (!entry) throw new ApiError("INVALID_PARAMS", `Choose a container destination for volume ${name} through the client-only podman.volume.configure endpoint first`);
       if (entry.readOnly && volumePermission(settings, name) === 2) throw new ApiError("FORBIDDEN", `Volume permits only read-only access: ${name}`);
       const destination = entry.destination;

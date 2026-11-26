@@ -11,7 +11,7 @@ import type { LaunchContext, LaunchSpec, PluginHost, ServerPlugin } from "agent-
 import { ApiError, bindMount, canonicalFuturePath, contains, directory, hostPath, normalize, parseSettings, permission, protect, requireDelegation, requireVolumeDelegation, roots, volumeNames, volumePermission, withConfiguredGrants } from "./policy.ts";
 import { createRelay } from "./relay.ts";
 import { mountIdentity } from "./mounts.ts";
-import { Volumes, validateVolumeDestination, volumeNameSchema } from "./volumes.ts";
+import { resolveVolumeMapping, Volumes, validateVolumeDestination, volumeNameSchema } from "./volumes.ts";
 import { grantDefaults, podmanServerSettings, startupConfig, validateConfig, type PodmanConfig, type PodmanPluginOptions } from "./config.ts";
 import { configuredGrants, effectiveImage, effectiveRuntime } from "./inheritance.ts";
 import { legacyRuntimeSnapshot, tokenizeOptions } from "./options.ts";
@@ -40,10 +40,10 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
   return { apiVersion: 1, name: "podman", setup(host: PluginHost) {
     host.registerServerSettings({ ...podmanServerSettings(defaults), async validateChange(next, previous, caller) {
       const nextConfig = validateConfig(next), previousConfig = validateConfig(previous);
-      // Restart-only volume policy is not live until restart; current registrations
-      // take precedence for all active destination-overlap preflights.
-      const liveVolumeMapping = (name: string) => config.volumes[name]
-        ?? nextConfig.volumeRegistrations[name] ?? nextConfig.volumes[name];
+      // Resolve paths exactly as launch validation does: startup operator policy,
+      // trusted assignment snapshot, then the global legacy registration fallback.
+      const volumeMapping = (name: string, assignments: Record<string, string> = {}) =>
+        resolveVolumeMapping(name, config.volumes, nextConfig.volumeRegistrations, assignments);
       const changedVolumes = [...new Set([...Object.keys(nextConfig.volumeRegistrations), ...Object.keys(previousConfig.volumeRegistrations)])]
         .filter(name => !isDeepStrictEqual(nextConfig.volumeRegistrations[name], previousConfig.volumeRegistrations[name]));
       if (changedVolumes.length) {
@@ -53,20 +53,24 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           if (Object.hasOwn(config.volumes, name)) throw new ApiError("FORBIDDEN", `Operator volume policy cannot be overridden: ${name}`);
           const newMapping = nextConfig.volumeRegistrations[name];
           if (newMapping) {
+            const defaultMapping = volumeMapping(name, nextConfig.defaultVolumeDestinations) ?? newMapping;
             const baselineNames = new Set([...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes]);
             for (const baselineName of baselineNames) {
               if (baselineName === name) continue;
-              const baselineMapping = liveVolumeMapping(baselineName);
-              if (baselineMapping && (contains(baselineMapping.destination, newMapping.destination) || contains(newMapping.destination, baselineMapping.destination)))
+              const baselineMapping = volumeMapping(baselineName, nextConfig.defaultVolumeDestinations);
+              if (baselineMapping && (contains(baselineMapping.destination, defaultMapping.destination) || contains(defaultMapping.destination, baselineMapping.destination)))
                 throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with live default volume ${baselineName}`);
             }
           }
-          const mapping = nextConfig.volumeRegistrations[name];
-          if (!mapping) continue;
-          validateVolumeDestination(mapping.destination, [...protectedPaths, config.mcpExecutable, config.entrypointExecutable]);
+          const registration = nextConfig.volumeRegistrations[name];
+          if (!registration) continue;
+          validateVolumeDestination(registration.destination, [...protectedPaths, config.mcpExecutable, config.entrypointExecutable]);
           const agents = await snapshot();
           for (const agent of agents.filter(a => !a.removedAt)) {
             const own = parseSettings(agent.settings.extensions?.podman);
+            const mapping = volumeMapping(name, own.configVolumeDestinations);
+            if (!mapping) continue;
+            validateVolumeDestination(mapping.destination, [...protectedPaths, config.mcpExecutable, config.entrypointExecutable]);
             const grants = withConfiguredGrants(own, configuredGrants(agent, agents) ?? parseSettings({}));
             const defaultVolumes = { readOnlyVolumes: nextConfig.readOnlyVolumes, readWriteVolumes: nextConfig.readWriteVolumes };
             const effectiveGrants = { ...grants,
@@ -77,7 +81,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
             if (roots(effectiveGrants).some(path => contains(path, mapping.destination) || contains(mapping.destination, path)))
               throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with a directory grant for agent ${agent.id}`);
             for (const other of volumeNames(effectiveGrants).filter(other => other !== name)) {
-              const otherMapping = liveVolumeMapping(other);
+              const otherMapping = volumeMapping(other, own.configVolumeDestinations);
               if (otherMapping && (contains(otherMapping.destination, mapping.destination) || contains(mapping.destination, otherMapping.destination)))
                 throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with another granted volume for agent ${agent.id}`);
             }

@@ -17,6 +17,7 @@ async function fixture(startTimeoutMs = 3000) {
   const dir = mkdtempSync(join(tmpdir(), "podman-server-settings-"));
   const workspace = join(dir, "workspace"); mkdirSync(workspace);
   const log = join(dir, "commands.jsonl"), alternateLog = join(dir, "alternate.jsonl");
+  writeFileSync(log, ""); writeFileSync(alternateLog, "");
   const volumeFile = join(dir, "volumes.json"), imageFile = join(dir, "images.json");
   writeFileSync(imageFile, JSON.stringify({
     'test:v1': 'a'.repeat(64), 'test:v2': 'b'.repeat(64), 'test:v3': 'c'.repeat(64), 'test:v4': 'd'.repeat(64),
@@ -50,7 +51,7 @@ async function fixture(startTimeoutMs = 3000) {
       plugins: [harness, createPodmanPlugin({ ...defaults, ...options })], limits: { startTimeoutMs, stopTimeoutMs: 1000, killTimeoutMs: 100 } });
     client = await OrganizationClient.connect(server.organization.socketPath);
   };
-  const commands = (file = log): string[][] => { try { return readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)); } catch { return []; } };
+  const commands = (file = log): string[][] => readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
   const runs = (file = log) => commands(file).filter(args => args[0] === "run");
   const group = () => client.request<ServerSettingsView>("organization.settings.get", { namespace: "podman" });
   const mutate = async (method: string, params: unknown) => client.wait(await client.request<Operation>(method, params));
@@ -138,8 +139,36 @@ test('volume destinations are independently scoped to Default and named configur
   expect(statSync(mountpoint, { bigint: true }).dev).toBe(originalIdentity.dev);
   expect(statSync(mountpoint, { bigint: true }).ino).toBe(originalIdentity.ino);
   expect(readFileSync(join(mountpoint, 'sentinel'), 'utf8')).toBe('unchanged');
-  expect(f.commands().some(args => args[0] === 'volume' && ['rm', 'create'].includes(args[1]!))).toBe(false);
+  const volumeCommands = f.commands().filter(args => args[0] === 'volume');
+  expect(volumeCommands.length).toBeGreaterThan(0);
+  expect(volumeCommands.every(args => ['inspect', 'ls'].includes(args[1]!))).toBe(true);
+  expect(volumeCommands.some(args => args[1] === 'inspect' && args.includes('pi'))).toBe(true);
+  expect(volumeCommands.some(args => args[1] === 'ls')).toBe(true);
 }, 60_000);
+
+test('legacy destination edit preflight resolves trusted agent snapshots like launch validation', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/legacy/pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/legacy/extra' });
+  const defaults = (await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
+  const profile = (id: string, destinations: Record<string, string>) => ({ ...defaults, id, name: id, image: 'test:v1',
+    cwd: f.workspace, readWriteDirs: [f.workspace], readOnlyVolumes: ['pi', 'extra'], readWriteVolumes: [], volumeDestinations: destinations });
+  await f.update({ containers: [profile('scoped', { pi: '/home/scoped/pi', extra: '/home/scoped/extra' }), profile('fallback', {})] });
+  const create = async (id: string, parentId: string | null) => f.mutate('agent.create', { parentId, settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { profile: { id, name: id, revision: (await f.group()).revision } } } } });
+  const scoped = await create('scoped', null);
+  expect(scoped.status, JSON.stringify(scoped.error)).toBe('completed');
+  const editPi = async (destination: string) => f.client.request('podman.volume.update', {
+    name: 'pi', destination, expectedRevision: (await f.group()).revision,
+  });
+  // Although this global fallback would collide with extra, the active agent's trusted scoped paths do not.
+  await editPi('/home/legacy/extra');
+  await editPi('/home/legacy/pi');
+  const fallback = await create('fallback', (scoped.result as AgentRecord).id);
+  expect(fallback.status, JSON.stringify(fallback.error)).toBe('completed');
+  // The second agent resolves through the global fallback, so the same collision must now be rejected.
+  await expect(editPi('/home/legacy/extra')).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+}, 30_000);
 
 test("Podman declares public server fields; validation/auth are authoritative and reads/saves do not probe", async () => {
   const f = await fixture();
@@ -817,11 +846,12 @@ test.each([1, 2, 3, 4, 5, 6])('version-%i settings migrate additively without lo
     oldRecord.overrides.containers = oldRecord.overrides.containers.map((item: any) => { const { volumeDestinations: _removed, ...legacy } = item; return legacy; });
   }
   f.server.organization.store.saveServerSettings({ ...oldRecord, version });
-  await f.restart();
+  const startupDestinations = version === 6 ? { pi: '/home/startup/.pi' } : {};
+  await f.restart({ defaultVolumeDestinations: startupDestinations });
   const migrated = await f.group();
   expect(migrated.version).toBe(7); expect(migrated.revision).toBe(record.revision + 1);
   expect(migrated.values.network).toBe('none'); expect(migrated.values.defaultOptions).toBe('--label=migrated-default');
-  expect(migrated.values.containers).toEqual([profile]); expect(migrated.values.defaultVolumeDestinations).toEqual({}); expect(migrated.values.volumes).toEqual(policy);
+  expect(migrated.values.containers).toEqual([profile]); expect(migrated.values.defaultVolumeDestinations).toEqual(startupDestinations); expect(migrated.values.volumes).toEqual(policy);
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
   expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi').destination).toBe('/home/pi/.pi');
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman).toMatchObject({ runtime: { options: '--label=migrated-profile' } });
