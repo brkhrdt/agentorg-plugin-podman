@@ -55,13 +55,13 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           if (newMapping) {
             const defaultVolumes = [...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes];
             const baselineProfiles = [
-              { name: 'Default', assignments: nextConfig.defaultVolumeDestinations, volumes: defaultVolumes },
-              ...nextConfig.containers.map(profile => ({ name: profile.name, assignments: profile.volumeDestinations,
+              { isDefault: true, name: 'Default', assignments: nextConfig.defaultVolumeDestinations, volumes: defaultVolumes },
+              ...nextConfig.containers.map(profile => ({ isDefault: false, name: profile.name, assignments: profile.volumeDestinations,
                 volumes: [...defaultVolumes, ...profile.readOnlyVolumes, ...profile.readWriteVolumes] })),
             ];
             for (const baseline of baselineProfiles) {
               const baselineNames = new Set(baseline.volumes);
-              if (baseline.name !== 'Default' && !baselineNames.has(name)) continue;
+              if (!baseline.isDefault && !baselineNames.has(name)) continue;
               const candidate = volumeMapping(name, baseline.assignments) ?? newMapping;
               for (const baselineName of baselineNames) {
                 if (baselineName === name) continue;

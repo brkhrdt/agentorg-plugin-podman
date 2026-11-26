@@ -146,12 +146,12 @@ test('volume destinations are independently scoped to Default and named configur
   expect(volumeCommands.some(args => args[1] === 'ls')).toBe(true);
 }, 60_000);
 
-test('legacy preflight ignores named-profile destinations for ungranted volumes', async () => {
+test.each(['Named', 'Default'])('legacy preflight ignores %s profile destinations for ungranted volumes', async profileName => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/legacy/pi' });
   await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/legacy/extra' });
   const defaults = (await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
-  const named = { ...defaults, id: 'named', name: 'Named', image: 'test:v1', readOnlyVolumes: ['extra'],
+  const named = { ...defaults, id: `profile-${profileName.toLowerCase()}`, name: profileName, image: 'test:v1', readOnlyVolumes: ['extra'],
     volumeDestinations: { extra: '/home/named/pi/child' } };
   await f.update({ containers: [named] });
   expect((await f.client.request<any>('organization.snapshot')).agents).toHaveLength(0);
