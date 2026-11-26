@@ -1,7 +1,7 @@
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "vitest";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OrganizationServer } from "../../agentorg/src/server.ts";
@@ -66,6 +66,38 @@ async function fixture(startTimeoutMs = 3000) {
   };
 }
 const bootstrap = (run: string[]) => JSON.parse(run[run.indexOf("--entrypoint") + 3]!);
+
+test('volume destinations are independently scoped to Default and named configurations', async () => {
+  const f = await fixture();
+  const volumes = JSON.parse(readFileSync(join(f.dir, 'volumes.json'), 'utf8'));
+  const mountpoint = volumes.pi.Mountpoint;
+  writeFileSync(join(mountpoint, 'sentinel'), 'unchanged');
+  const originalIdentity = statSync(mountpoint);
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+
+  const control = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ['pi'] } } } });
+  expect(control.status, JSON.stringify(control.error)).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
+
+  const group = await f.group();
+  const defaults = group.fields.find(field => field.key === 'containers')!.itemDefaults!;
+  const profile = (id: string, name: string, destination: string) => ({ ...defaults, id, name, image: 'test:v1',
+    cwd: f.workspace, readOnlyVolumes: ['pi'], readWriteVolumes: [], volumeDestinations: { pi: destination } });
+  const scopedContract = {
+    defaultVolumeDestinations: { pi: '/home/pi/.pi' },
+    containers: [profile('a', 'A', '/home/podman/.pi'), profile('b', 'B', '/home/fixture/.pi')],
+  };
+
+  // Safety checks run before the expected schema failure; this test uses only disposable fake-engine state.
+  expect(statSync(mountpoint).dev).toBe(originalIdentity.dev);
+  expect(statSync(mountpoint).ino).toBe(originalIdentity.ino);
+  expect(readFileSync(join(mountpoint, 'sentinel'), 'utf8')).toBe('unchanged');
+  expect(f.commands().some(args => args[0] === 'volume' && ['rm', 'create'].includes(args[1]!))).toBe(false);
+
+  // The proposed scoped settings contract must be accepted; base currently rejects its unknown fields.
+  await expect(f.update(scopedContract)).resolves.toMatchObject({ values: scopedContract });
+});
 
 test("Podman declares public server fields; validation/auth are authoritative and reads/saves do not probe", async () => {
   const f = await fixture();
