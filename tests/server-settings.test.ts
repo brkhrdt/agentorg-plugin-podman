@@ -146,6 +146,20 @@ test('volume destinations are independently scoped to Default and named configur
   expect(volumeCommands.some(args => args[1] === 'ls')).toBe(true);
 }, 60_000);
 
+test('legacy destination preflight checks named-profile assignments even with no active agents', async () => {
+  const f = await fixture();
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/legacy/pi' });
+  await f.client.request('podman.volume.configure', { name: 'extra', destination: '/home/legacy/extra' });
+  const defaults = (await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
+  const named = { ...defaults, id: 'named', name: 'Named', image: 'test:v1', readOnlyVolumes: ['pi', 'extra'],
+    volumeDestinations: { extra: '/home/named/pi/child' } };
+  await f.update({ readOnlyVolumes: ['pi', 'extra'], defaultVolumeDestinations: { pi: '/home/default/pi', extra: '/home/default/extra' }, containers: [named] });
+  expect((await f.client.request<any>('organization.snapshot')).agents).toHaveLength(0);
+  const group = await f.group();
+  await expect(f.client.request('podman.volume.update', { name: 'pi', destination: '/home/named/pi', expectedRevision: group.revision }))
+    .rejects.toMatchObject({ code: 'INVALID_PARAMS', message: expect.stringContaining('live default volume extra') });
+}, 20_000);
+
 test('legacy destination edit preflight resolves trusted agent snapshots like launch validation', async () => {
   const f = await fixture();
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/legacy/pi' });
@@ -153,7 +167,9 @@ test('legacy destination edit preflight resolves trusted agent snapshots like la
   const defaults = (await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!;
   const profile = (id: string, destinations: Record<string, string>) => ({ ...defaults, id, name: id, image: 'test:v1',
     cwd: f.workspace, readWriteDirs: [f.workspace], readOnlyVolumes: ['pi', 'extra'], readWriteVolumes: [], volumeDestinations: destinations });
-  await f.update({ containers: [profile('scoped', { pi: '/home/scoped/pi', extra: '/home/scoped/extra' }), profile('fallback', {})] });
+  const scopedProfile = profile('scoped', { pi: '/home/scoped/pi', extra: '/home/scoped/extra' });
+  const fallbackProfile = profile('fallback', {});
+  await f.update({ containers: [scopedProfile] });
   const create = async (id: string, parentId: string | null) => f.mutate('agent.create', { parentId, settings: { harness: 'fixture', cwd: f.workspace,
     extensions: { podman: { profile: { id, name: id, revision: (await f.group()).revision } } } } });
   const scoped = await create('scoped', null);
@@ -164,6 +180,7 @@ test('legacy destination edit preflight resolves trusted agent snapshots like la
   // Although this global fallback would collide with extra, the active agent's trusted scoped paths do not.
   await editPi('/home/legacy/extra');
   await editPi('/home/legacy/pi');
+  await f.update({ containers: [scopedProfile, fallbackProfile] });
   const fallback = await create('fallback', (scoped.result as AgentRecord).id);
   expect(fallback.status, JSON.stringify(fallback.error)).toBe('completed');
   // The second agent resolves through the global fallback, so the same collision must now be rejected.

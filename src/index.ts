@@ -53,13 +53,21 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           if (Object.hasOwn(config.volumes, name)) throw new ApiError("FORBIDDEN", `Operator volume policy cannot be overridden: ${name}`);
           const newMapping = nextConfig.volumeRegistrations[name];
           if (newMapping) {
-            const defaultMapping = volumeMapping(name, nextConfig.defaultVolumeDestinations) ?? newMapping;
-            const baselineNames = new Set([...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes]);
-            for (const baselineName of baselineNames) {
-              if (baselineName === name) continue;
-              const baselineMapping = volumeMapping(baselineName, nextConfig.defaultVolumeDestinations);
-              if (baselineMapping && (contains(baselineMapping.destination, defaultMapping.destination) || contains(defaultMapping.destination, baselineMapping.destination)))
-                throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with live default volume ${baselineName}`);
+            const defaultVolumes = [...nextConfig.readOnlyVolumes, ...nextConfig.readWriteVolumes];
+            const baselineProfiles = [
+              { name: 'Default', assignments: nextConfig.defaultVolumeDestinations, volumes: defaultVolumes },
+              ...nextConfig.containers.map(profile => ({ name: profile.name, assignments: profile.volumeDestinations,
+                volumes: [...defaultVolumes, ...profile.readOnlyVolumes, ...profile.readWriteVolumes] })),
+            ];
+            for (const baseline of baselineProfiles) {
+              const baselineNames = new Set(baseline.volumes);
+              const candidate = volumeMapping(name, baseline.assignments) ?? newMapping;
+              for (const baselineName of baselineNames) {
+                if (baselineName === name) continue;
+                const baselineMapping = volumeMapping(baselineName, baseline.assignments);
+                if (baselineMapping && (contains(baselineMapping.destination, candidate.destination) || contains(candidate.destination, baselineMapping.destination)))
+                  throw new ApiError("INVALID_PARAMS", `Volume destination conflicts with live default volume ${baselineName} in ${baseline.name} configuration`);
+              }
             }
           }
           const registration = nextConfig.volumeRegistrations[name];
