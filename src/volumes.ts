@@ -4,6 +4,8 @@ import { ApiError, contains, protect, roots, volumeNames, volumePermission, type
 import { mountIdentity, type MountIdentity } from "./mounts.ts";
 
 export const volumeNameSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/).max(128);
+export const volumeDestinationsSchema = z.record(volumeNameSchema, z.string().min(1)).default({});
+export type VolumeDestinations = z.output<typeof volumeDestinationsSchema>;
 /** Optional operator defaults, not an eligibility allowlist. */
 export const volumeConfigSchema = z.record(volumeNameSchema, z.object({
   destination: z.string().min(1),
@@ -89,11 +91,14 @@ export class Volumes {
     }
     return { volumes };
   }
-  async validate(settings: ContainerSettings, protectedPaths: string[]): Promise<VolumeMount[]> {
+  async validate(settings: ContainerSettings, protectedPaths: string[], overrides: VolumeDestinations = {}): Promise<VolumeMount[]> {
     const result: VolumeMount[] = [];
     const destinations: string[] = [];
     for (const name of volumeNames(settings)) {
-      const entry = this.mapping(name);
+      const policy = Object.hasOwn(this.config, name) ? this.config[name] : undefined;
+      const legacy = this.registrations.get(name) ?? this.persisted()[name];
+      const override = overrides[name];
+      const entry = policy ?? (override ? { ...(legacy ?? { readOnly: false }), destination: override } : legacy);
       if (!entry) throw new ApiError("INVALID_PARAMS", `Choose a container destination for volume ${name} through the client-only podman.volume.configure endpoint first`);
       if (entry.readOnly && volumePermission(settings, name) === 2) throw new ApiError("FORBIDDEN", `Volume permits only read-only access: ${name}`);
       const destination = entry.destination;

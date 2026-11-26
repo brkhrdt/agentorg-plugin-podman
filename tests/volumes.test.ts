@@ -111,6 +111,19 @@ test('client registrations are serialized, process-local, and require fresh regi
   expect(await readFile(legacyFile, 'utf8')).toBe(sentinel);
 });
 
+test('profile destinations override only legacy paths; startup operator path and RO policy remain locked', async () => {
+  const { command, config } = await setup();
+  const grants = parseSettings({ readOnlyVolumes: ['pi'] });
+  const operator = new Volumes(volumeConfigSchema.parse({ pi: { destination: '/home/operator/.pi', readOnly: true } }), command);
+  expect((await operator.validate(grants, [], { pi: '/home/profile/.pi' }))[0]!.argument).toBe('pi:/home/operator/.pi:ro,nocopy');
+  await expect(operator.validate(parseSettings({ readWriteVolumes: ['pi'] }), [], { pi: '/home/profile/.pi' })).rejects.toThrow('only read-only');
+
+  const registered = new Volumes({}, command, () => ({ pi: { destination: '/home/legacy/.pi', readOnly: true } }));
+  expect((await registered.validate(grants, [], { pi: '/home/profile/.pi' }))[0]!.argument).toBe('pi:/home/profile/.pi:ro,nocopy');
+  expect((await registered.validate(grants, []))[0]!.argument).toBe('pi:/home/legacy/.pi:ro,nocopy');
+  expect(config.pi!.destination).toBe('/home/pi/.pi');
+});
+
 test('volume gate rejects omitted/redirected mounts and changed access modes', () => {
   const manifest = [{ path: '/home/pi/.pi', readOnly: true }];
   const info = '42 31 8:1 /volumes/pi /home/pi/.pi ro,nosuid - ext4 /dev/root rw\n';

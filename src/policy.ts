@@ -34,6 +34,8 @@ export const containerSettingsSchema = z.object({
   configGrants: grantSetSchema.optional(),
   /** Non-authoritative provenance for explicit per-agent directory grants. */
   directoryExtras: directoryExtrasSchema.optional(),
+  /** Trusted server-derived selected-profile destination snapshot; never agent-editable. */
+  configVolumeDestinations: z.record(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/).max(128), z.string().min(1)).optional(),
   runtime: containerRuntimeSchema.optional(),
   image: z.string().min(1).refine(s => !s.startsWith("-") && !/\s|\0/.test(s), "Invalid image reference").nullable().optional(),
   /** Provenance of a locally frozen image snapshot; trusted-client propagation only. */

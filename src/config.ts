@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { ServerSettingsDefinition } from "agent-organization/plugin";
 import { ApiError, containerSettingsSchema, envSchema, networkSchema, parseSettings, type ContainerGrants } from "./policy.ts";
 import { profilesSchema, profileFields } from "./profiles.ts";
-import { validateVolumeDestination, volumeConfigSchema } from "./volumes.ts";
+import { validateVolumeDestination, volumeConfigSchema, volumeDestinationsSchema } from "./volumes.ts";
 import { DEFAULT_OPTIONS, optionsSchema } from "./options.ts";
 
 const executable = z.string().min(1).max(4096).refine(s => !s.startsWith("-") && !/[\0\r\n]/.test(s), "Invalid executable");
@@ -16,6 +16,7 @@ export const configSchema = z.object({
   containerGid: z.number().int().min(1).max(65535),
   network: networkSchema,
   containers: profilesSchema.default([]),
+  defaultVolumeDestinations: volumeDestinationsSchema,
   readOnlyDirs: containerSettingsSchema.shape.readOnlyDirs,
   readWriteDirs: containerSettingsSchema.shape.readWriteDirs,
   readOnlyVolumes: containerSettingsSchema.shape.readOnlyVolumes,
@@ -36,7 +37,7 @@ const builtins: PodmanConfig = {
   podmanExecutable: "podman",
   mcpExecutable: "/usr/local/bin/agentorg-podman-mcp",
   entrypointExecutable: "/usr/local/bin/agentorg-podman-exec",
-  containerUid: 1000, containerGid: 1000, network: "pasta", volumes: {}, volumeRegistrations: {}, containers: [],
+  containerUid: 1000, containerGid: 1000, network: "pasta", volumes: {}, volumeRegistrations: {}, containers: [], defaultVolumeDestinations: {},
   readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [],
   env: ["ORG_PI_CONFIG", "ORG_PI_MCP_SERVERS", "ORG_PI_EXTENSION", "AGENTORG_SKILL_FILES"],
 };
@@ -49,6 +50,8 @@ export function validateConfig(value: unknown): PodmanConfig {
   if (new Set(dirs).size !== dirs.length || dirs.some(path => /[\0\r\n]/.test(path))) throw new ApiError('INVALID_PARAMS', 'Duplicate, conflicting or invalid default directories');
   for (const entry of [...Object.values(config.volumes), ...Object.values(config.volumeRegistrations)])
     validateVolumeDestination(entry.destination, [config.mcpExecutable, config.entrypointExecutable]);
+  for (const destination of [...Object.values(config.defaultVolumeDestinations), ...config.containers.flatMap(profile => Object.values(profile.volumeDestinations))])
+    validateVolumeDestination(destination, [config.mcpExecutable, config.entrypointExecutable]);
   return config;
 }
 export function startupConfig(options: PodmanPluginOptions): PodmanConfig {
@@ -63,7 +66,7 @@ export function grantDefaults(config: ContainerGrants): ContainerGrants {
 
 export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefinition {
   return {
-    namespace: "podman", title: "Podman containers", version: 6,
+    namespace: "podman", title: "Podman containers", version: 7,
     description: "Named container configurations selectable when creating agents, plus server-wide defaults. No credentials or automatic restarts.",
     defaults,
     fields: [
@@ -78,7 +81,11 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
         description: "Non-root image group ID for new containers; must match the image." },
       { key: "env", label: "Environment variables", editor: "list", effect: "future-launch",
         description: "Environment variable NAMES permitted from trusted harness launch specs. Values come from that harness, not the host environment; the generation token is always removed." },
+      { key: "defaultVolumeDestinations", label: "Default volume destinations — Fallback", editor: "object-map", effect: "future-launch",
+        description: "Container paths used by Default selections when no per-profile override or startup operator policy applies. Does not alter legacy volume registrations or named profiles. Remove a key to fall back to the legacy global registration." },
       ...profileFields.filter(field => ['readOnlyDirs', 'readWriteDirs', 'readOnlyVolumes', 'readWriteVolumes'].includes(field.key)).map(field => ({ ...field,
+        ...(field.key === 'readOnlyVolumes' && { choicesEndpoint: 'podman.choices.volumes.defaults.ro' }),
+        ...(field.key === 'readWriteVolumes' && { choicesEndpoint: 'podman.choices.volumes.defaults.rw' }),
         description: field.key.endsWith('Dirs')
           ? 'Seed new client-created drafts and configurations only; do not mount automatically. Saving never rewrites existing agents.'
           : 'Live server-wide exact-name volume baseline on future launches, including descendants; operator mode wins collisions and defaults are not persisted in agent grants. Saves do not restart running agents. RW exposes shared mutable data to every container using that volume.' })),
@@ -99,13 +106,14 @@ export function podmanServerSettings(defaults: PodmanConfig): ServerSettingsDefi
           readOnlyDirs: 'readOnlyDirs', readWriteDirs: 'readWriteDirs', readOnlyVolumes: 'readOnlyVolumes', readWriteVolumes: 'readWriteVolumes' },
         itemDefaults: { id: "", name: "New container", image: defaults.defaultImage, options: defaults.defaultOptions, network: defaults.network,
           containerUid: defaults.containerUid, containerGid: defaults.containerGid, env: defaults.env,
-          cwd: "", ...grantDefaults(defaults) } },
+          cwd: "", volumeDestinations: {}, ...grantDefaults(defaults) } },
     ],
     validate: value => validateConfig(value),
     migrate(overrides, fromVersion) {
-      if (![1, 2, 3, 4, 5].includes(fromVersion)) throw new Error("Unsupported Podman settings version");
-      return { ...overrides, volumeRegistrations: overrides.volumeRegistrations ?? {},
-        containers: Array.isArray(overrides.containers) ? overrides.containers.map((item: any) => ({ ...item, options: item.options === undefined ? DEFAULT_OPTIONS : item.options })) : overrides.containers };
+      if (![1, 2, 3, 4, 5, 6].includes(fromVersion)) throw new Error("Unsupported Podman settings version");
+      return { ...overrides, volumeRegistrations: overrides.volumeRegistrations ?? {}, defaultVolumeDestinations: overrides.defaultVolumeDestinations ?? {},
+        containers: Array.isArray(overrides.containers) ? overrides.containers.map((item: any) => ({ volumeDestinations: {}, ...item, options: item.options === undefined ? DEFAULT_OPTIONS : item.options })) : overrides.containers,
+      };
     },
   };
 }

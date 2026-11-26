@@ -72,37 +72,79 @@ test('volume destinations are independently scoped to Default and named configur
   const volumes = JSON.parse(readFileSync(join(f.dir, 'volumes.json'), 'utf8'));
   const mountpoint = volumes.pi.Mountpoint;
   writeFileSync(join(mountpoint, 'sentinel'), 'unchanged');
-  const originalIdentity = statSync(mountpoint);
-  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
+  const originalIdentity = statSync(mountpoint, { bigint: true });
+  await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/legacy/.pi' });
 
-  const control = await f.mutate('agent.create', { settings: { harness: 'fixture', cwd: f.workspace,
-    extensions: { podman: { readWriteDirs: [f.workspace], readOnlyVolumes: ['pi'] } } } });
-  expect(control.status, JSON.stringify(control.error)).toBe('completed');
-  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
-
-  const group = await f.group();
-  const defaults = group.fields.find(field => field.key === 'containers')!.itemDefaults!;
+  const initial = await f.group();
+  const defaults = initial.fields.find(field => field.key === 'containers')!.itemDefaults!;
   const profile = (id: string, name: string, destination: string) => ({ ...defaults, id, name, image: 'test:v1',
-    cwd: f.workspace, readOnlyVolumes: ['pi'], readWriteVolumes: [], volumeDestinations: { pi: destination } });
+    cwd: f.workspace, readWriteDirs: [f.workspace], readOnlyVolumes: ['pi'], readWriteVolumes: [], volumeDestinations: { pi: destination } });
   const scopedContract = {
+    readWriteDirs: [f.workspace], readOnlyVolumes: ['pi'],
     defaultVolumeDestinations: { pi: '/home/pi/.pi' },
     containers: [profile('a', 'A', '/home/podman/.pi'), profile('b', 'B', '/home/fixture/.pi')],
   };
+  const saved = await f.update(scopedContract);
+  expect(saved.values.volumeRegistrations).toEqual({ pi: { destination: '/home/legacy/.pi', readOnly: false } });
+  const profileChoices = await f.client.request<any>('podman.choices.volumes.ro', {});
+  const globalChoices = await f.client.request<any>('podman.choices.volumes.defaults.ro', {});
+  expect(profileChoices.choices.find((choice: any) => choice.value === 'pi')).not.toHaveProperty('edit');
+  expect(globalChoices.choices.find((choice: any) => choice.value === 'pi').edit.endpoint).toBe('podman.volume.update');
 
-  // Safety checks run before the expected schema failure; this test uses only disposable fake-engine state.
-  expect(statSync(mountpoint).dev).toBe(originalIdentity.dev);
-  expect(statSync(mountpoint).ino).toBe(originalIdentity.ino);
+  const launch = async (id: string, name: string, parentId: string | null) => {
+    const op = await f.mutate('agent.create', { parentId, settings: { harness: 'fixture', cwd: f.workspace,
+      extensions: { podman: { profile: { id, name, revision: (await f.group()).revision } } } } });
+    expect(op.status, JSON.stringify(op.error)).toBe('completed'); return (op.result as AgentRecord).id;
+  };
+  const root = await launch('default', 'Default', null);
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root })).settings.extensions?.podman).toMatchObject({ configVolumeDestinations: { pi: '/home/pi/.pi' } });
+  const injected = await f.mutate('agent.modify', { agentId: root, settings: { extensions: { podman: { configVolumeDestinations: { pi: '/home/attacker/.pi' } } } } });
+  expect(injected.error?.code).toBe('FORBIDDEN');
+  await launch('a', 'A', root); await launch('b', 'B', root);
+  const launchRuns = f.runs();
+  expect(launchRuns.map(args => args.filter(arg => arg.startsWith('pi:/')))).toEqual([
+    ['pi:/home/pi/.pi:ro,nocopy'], ['pi:/home/podman/.pi:ro,nocopy'], ['pi:/home/fixture/.pi:ro,nocopy'],
+  ]);
+  for (const [run, destination] of launchRuns.map((args, index) => [args, ['/home/pi/.pi', '/home/podman/.pi', '/home/fixture/.pi'][index]!] as const)) {
+    const identity = bootstrap(run).volumes[0];
+    expect(identity).toMatchObject({ path: destination, readOnly: true });
+    expect(identity.dev).toBe(originalIdentity.dev.toString()); expect(identity.ino).toBe(originalIdentity.ino.toString());
+  }
+  const inherited = await f.create(root);
+  expect(inherited.status).toBe('completed');
+  expect((inherited.result as AgentRecord).settings.extensions?.podman).toMatchObject({ configVolumeDestinations: { pi: '/home/pi/.pi' } });
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
+
+  // Existing assignment retains its server-derived snapshot across unrelated catalog edits/restarts.
+  const resetA = { ...profile('a', 'A', '/unused'), volumeDestinations: {} };
+  await f.update({ defaultVolumeDestinations: { pi: '/home/pi/.pi' }, containers: [resetA, scopedContract.containers[1]] });
+  expect((await f.mutate('agent.modify', { agentId: root, settings: { options: { thinking: 'high' } } })).status).toBe('completed');
+  expect((await f.client.request<AgentRecord>('agent.get', { agentId: root })).settings.extensions?.podman).toMatchObject({ configVolumeDestinations: { pi: '/home/pi/.pi' } });
+  expect((await f.mutate('agent.restart', { agentId: root })).status).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/pi/.pi:ro,nocopy');
+
+  // Reselecting A after deleting its key uses the legacy registration, not Default's map.
+  const aReset = await launch('a', 'A', root);
+  expect(f.runs().at(-1)).toContain('pi:/home/legacy/.pi:ro,nocopy');
+  // Removing a Default key resets only Default to the legacy registration.
+  const reset = await f.update({ defaultVolumeDestinations: {}, containers: [resetA, scopedContract.containers[1]] });
+  const defaultReset = await f.mutate('agent.create', { parentId: root, settings: { harness: 'fixture', cwd: f.workspace,
+    extensions: { podman: { profile: { id: 'default', name: 'Default', revision: reset.revision } } } } });
+  expect(defaultReset.status, JSON.stringify(defaultReset.error)).toBe('completed');
+  expect(f.runs().at(-1)).toContain('pi:/home/legacy/.pi:ro,nocopy');
+  expect(aReset).toBeTruthy();
+
+  // Safety checks precede no destructive operation: fake-engine volume identity and data remain stable.
+  expect(statSync(mountpoint, { bigint: true }).dev).toBe(originalIdentity.dev);
+  expect(statSync(mountpoint, { bigint: true }).ino).toBe(originalIdentity.ino);
   expect(readFileSync(join(mountpoint, 'sentinel'), 'utf8')).toBe('unchanged');
   expect(f.commands().some(args => args[0] === 'volume' && ['rm', 'create'].includes(args[1]!))).toBe(false);
-
-  // The proposed scoped settings contract must be accepted; base currently rejects its unknown fields.
-  await expect(f.update(scopedContract)).resolves.toMatchObject({ values: scopedContract });
-});
+}, 60_000);
 
 test("Podman declares public server fields; validation/auth are authoritative and reads/saves do not probe", async () => {
   const f = await fixture();
   const group = await f.group();
-  expect(group.plugin).toBe("podman"); expect(group.version).toBe(6); expect(group.revision).toBe(0);
+  expect(group.plugin).toBe("podman"); expect(group.version).toBe(7); expect(group.revision).toBe(0);
   expect(group.fields.map(field => field.key).sort()).toEqual(Object.keys(group.defaults).sort());
   expect(group.fields.filter(field => field.effect === "restart").map(field => field.key).sort())
     .toEqual(["volumes", "podmanExecutable", "mcpExecutable", "entrypointExecutable"].sort());
@@ -110,6 +152,8 @@ test("Podman declares public server fields; validation/auth are authoritative an
   expect(group.defaults.defaultOptions).toBe('--cap-drop=ALL --security-opt=no-new-privileges');
   expect(group.fields.find(field => field.key === 'defaultOptions')?.editor).toBe('text');
   expect(group.fields.find(field => field.key === 'volumes')?.deprecated).toBe(true);
+  expect(group.fields.find(field => field.key === 'defaultVolumeDestinations')?.editor).toBe('object-map');
+  expect(group.fields.find(field => field.key === 'containers')?.itemFields?.find(field => field.key === 'volumeDestinations')?.editor).toBe('object-map');
   expect(group.fields.filter(field => !field.deprecated && /^(readOnly|readWrite)/.test(field.key)).map(field => field.key))
     .toEqual(['readOnlyDirs', 'readWriteDirs', 'readOnlyVolumes', 'readWriteVolumes']);
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
@@ -127,12 +171,14 @@ test("Podman declares public server fields; validation/auth are authoritative an
     { readOnlyVolumes: ['pi'], readWriteVolumes: ['pi'] }, { readWriteVolumes: ['--bad'] },
     { volumes: { pi: { destination: "relative" } } }, { volumes: { pi: { destination: "/home/pi/../pi" } } },
     { volumes: { pi: { destination: "/home/pi/.pi,ro=false" } } }, { volumes: { "--bad": { destination: "/home/pi/.pi" } } },
+    { defaultVolumeDestinations: { pi: "relative" } }, { containers: [{ ...((await f.group()).fields.find(field => field.key === 'containers')!.itemDefaults!), id: 'bad', name: 'Bad', volumeDestinations: { pi: '/home/pi/../escape' } }] },
     { volumes: { pi: { destination: "/home/pi/.pi", readOnly: "false" } } },
     { volumes: { pi: { destination: "/home/pi/.pi", apiKey: "not-allowed" } } }, { env: { API_KEY: "not-allowed" } },
   ];
   for (const patch of invalid) await expect(f.update(patch)).rejects.toMatchObject({ code: "INVALID_PARAMS" });
   for (const patch of [
     { volumes: { pi: { destination: "/usr/local/bin" } } },
+    { defaultVolumeDestinations: { pi: "/usr/local/bin" } },
     { mcpExecutable: "/home/pi/helpers/mcp", volumes: { pi: { destination: "/home/pi/helpers" } } },
   ]) await expect(f.update(patch)).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("podman:") });
   expect((await f.group()).revision).toBe(0); expect(f.commands()).toHaveLength(commandCount);
@@ -601,7 +647,7 @@ test('live volume defaults are enforced on root and descendants without persisti
   const childAfter = await f.client.request<AgentRecord>('agent.get', { agentId: child!.id });
   const childPodman = childAfter.settings.extensions?.podman as Record<string, unknown>;
   expect(childPodman.readOnlyVolumes).toEqual([]); expect(childPodman.readWriteVolumes).toEqual([]);
-}, 30_000);
+}, 60_000);
 
  test('trusted explicit volume extras survive removal of an identical live default', async () => {
   const f = await fixture();
@@ -708,7 +754,7 @@ test("named configurations validate local images, persist, and snapshot runtime/
   const catalog = await f.client.request<any>('podman.profiles', {});
   expect(catalog.revision).toBe(saved.revision);
   expect(catalog.profiles).toEqual([{ id: 'default', name: 'Default', image: 'test:v1', options: '--cap-drop=ALL --security-opt=no-new-privileges', network: 'pasta', containerUid: 1000, containerGid: 1000,
-    env: ['ORG_PI_CONFIG', 'ORG_PI_MCP_SERVERS', 'ORG_PI_EXTENSION', 'AGENTORG_SKILL_FILES'], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] }, profile]);
+    env: ['ORG_PI_CONFIG', 'ORG_PI_MCP_SERVERS', 'ORG_PI_EXTENSION', 'AGENTORG_SKILL_FILES'], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [], volumeDestinations: {} }, profile]);
   const createFrom = (parentId: string | null, selected: typeof profile, revision: number) => f.mutate('agent.create', { parentId,
     settings: { harness: 'fixture', cwd: f.workspace, extensions: { podman: {
       image: selected.image, readWriteDirs: [f.workspace], profile: { id: selected.id, name: selected.name, revision },
@@ -751,11 +797,11 @@ test("named configurations validate local images, persist, and snapshot runtime/
   await f.restart(); expect((await f.group()).values.containers).toEqual([]);
 }, 25_000);
 
-test.each([1, 2, 3, 4, 5])('version-%i settings migrate additively without losing operator overrides', async version => {
+test.each([1, 2, 3, 4, 5, 6])('version-%i settings migrate additively without losing operator overrides', async version => {
   const f = await fixture();
   const policy = { extra: { destination: '/home/pi/extra', readOnly: false } };
   const profile = { id: 'migration-profile', name: 'Migration', image: 'test:v1', options: '--label=migrated-profile', network: 'none',
-    containerUid: 1200, containerGid: 1201, env: [], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] };
+    containerUid: 1200, containerGid: 1201, env: [], cwd: '', readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [], volumeDestinations: {} };
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
   await f.update({ network: 'none', defaultOptions: '--label=migrated-default', containers: [profile], volumes: policy });
   const selected = await f.group();
@@ -765,12 +811,17 @@ test.each([1, 2, 3, 4, 5])('version-%i settings migrate additively without losin
   const root = created.result as AgentRecord;
   expect(root.settings.extensions?.podman).toMatchObject({ runtime: { options: '--label=migrated-profile' } });
   const record = f.server.organization.store.serverSettings('podman')!;
-  f.server.organization.store.saveServerSettings({ ...record, version });
+  const oldRecord = structuredClone(record) as any;
+  if (version === 6) {
+    delete oldRecord.overrides.defaultVolumeDestinations;
+    oldRecord.overrides.containers = oldRecord.overrides.containers.map((item: any) => { const { volumeDestinations: _removed, ...legacy } = item; return legacy; });
+  }
+  f.server.organization.store.saveServerSettings({ ...oldRecord, version });
   await f.restart();
   const migrated = await f.group();
-  expect(migrated.version).toBe(6); expect(migrated.revision).toBe(record.revision + 1);
+  expect(migrated.version).toBe(7); expect(migrated.revision).toBe(record.revision + 1);
   expect(migrated.values.network).toBe('none'); expect(migrated.values.defaultOptions).toBe('--label=migrated-default');
-  expect(migrated.values.containers).toEqual([profile]); expect(migrated.values.volumes).toEqual(policy);
+  expect(migrated.values.containers).toEqual([profile]); expect(migrated.values.defaultVolumeDestinations).toEqual({}); expect(migrated.values.volumes).toEqual(policy);
   expect(await f.client.request<any>('podman.defaults', {})).toEqual({ readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] });
   expect((await f.client.request<any>('podman.volumes', {})).volumes.find((v: any) => v.name === 'pi').destination).toBe('/home/pi/.pi');
   expect((await f.client.request<AgentRecord>('agent.get', { agentId: root.id })).settings.extensions?.podman).toMatchObject({ runtime: { options: '--label=migrated-profile' } });
@@ -815,7 +866,7 @@ test("option catalogs contain public local image tags and exact eligible volume/
   await f.client.request('podman.volume.configure', { name: 'pi', destination: '/home/pi/.pi' });
   expect((await f.client.request<any>('podman.choices.volumes.defaults', {})).choices.find((v: any) => v.value === 'pi').defaults.destination).toBe('/home/pi/.pi');
   const volumes = await f.client.request<any>('podman.choices.volumes.ro', {});
-  expect(volumes.choices.find((v: any) => v.value === 'pi').label).toBe('pi → /home/pi/.pi');
+  expect(volumes.choices.find((v: any) => v.value === 'pi').label).toBe('pi → /home/pi/.pi · fallback');
   expect(JSON.stringify(volumes)).not.toContain(f.dir);
   const network = (await f.group()).fields.find(field => field.key === 'network')!;
   expect(network.choices).toEqual(['slirp4netns', 'pasta', 'none']);
@@ -855,4 +906,4 @@ test("operator volume policy takes precedence while client registrations remain 
   await f.update({}, ["volumes"]); await f.restart();
   expect((await f.mutate("agent.restart", { agentId: root.id })).status).toBe("completed");
   expect(f.runs().at(-1)).toContain("pi:/home/pi/.pi:ro,nocopy");
-}, 20_000);
+}, 60_000);

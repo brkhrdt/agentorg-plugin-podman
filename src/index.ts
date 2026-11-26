@@ -254,6 +254,14 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       // an existing frozen snapshot. Distinguish it by persisted agent identity.
       const isNewAgent = !agents.some(record => record.id === agent.id);
       const profileChanged = value.profile !== undefined && (isNewAgent || !isDeepStrictEqual(value.profile, priorAssignment.profile));
+      const selectedVolumeDestinations = (profile: NonNullable<typeof value.profile>) => {
+        const catalog = currentConfig();
+        if (profile.id === "default") return catalog.defaultVolumeDestinations;
+        const found = catalog.containers.find(item => item.id === profile.id);
+        if (!found) throw new ApiError("CONFLICT", "Container configuration was removed; select a current configuration");
+        return found.volumeDestinations;
+      };
+      const parentVolumeDestinations = parent ? parseSettings(parent.settings.extensions?.podman).configVolumeDestinations : undefined;
       const optionsSnapshot = profileChanged ? selectedOptions(value.profile!)
         : priorAssignment.runtime?.options ?? effectiveRuntime({ ...agent, settings }, agents)?.options ?? currentConfig().defaultOptions;
       // Materialize a complete assignment on new/reselected containers. Preserve a prior
@@ -270,6 +278,9 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         profile: input.profile ?? (hasPriorAssignment ? priorAssignment.profile : undefined),
         configGrants: input.configGrants ?? (hasPriorAssignment ? priorAssignment.configGrants : { readOnlyDirs: [], readWriteDirs: [], readOnlyVolumes: [], readWriteVolumes: [] }),
         directoryExtras: input.directoryExtras ?? priorAssignment.directoryExtras,
+        configVolumeDestinations: profileChanged ? selectedVolumeDestinations(value.profile!)
+          : hasPriorAssignment ? priorAssignment.configVolumeDestinations
+            : isNewAgent ? (parent ? parentVolumeDestinations : currentConfig().defaultVolumeDestinations) : undefined,
       } : input;
       const provenance = assigned.directoryExtras;
       const { directoryExtras: _untrustedProvenance, ...assignedGrants } = assigned;
@@ -301,7 +312,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         throw new ApiError("INVALID_PARAMS", "Effective live volume grants exceed the 128-volume per-mode limit");
       const effective = { ...persisted, readOnlyVolumes: roVolumes, readWriteVolumes: rwVolumes };
       protect(effective, protectedPaths);
-      await volumes.validate(effective, volumeProtectedPaths());
+      await volumes.validate(effective, volumeProtectedPaths(), value.configVolumeDestinations ?? {});
       if (!permission(effective, cwd)) throw new ApiError("INVALID_PARAMS", "cwd must be covered by an explicit readOnlyDirs or readWriteDirs mount");
       return { ...settings, cwd, extensions: { ...settings.extensions, podman: launch ? effective : persisted } };
     }
@@ -319,6 +330,8 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
           throw new ApiError("CONFLICT", "Container configuration changed or was removed; select it again before creating the agent");
       }
       const requestedPodman = (context.settingsPatch?.extensions as Record<string, unknown> | undefined)?.podman;
+      if (requestedPodman && typeof requestedPodman === "object" && (Object.hasOwn(requestedPodman, "configVolumeDestinations") || Object.hasOwn(requestedPodman, "volumeDestinations")))
+        throw new ApiError("FORBIDDEN", "Volume destination snapshots are server-managed; edit trusted Default or configuration settings instead");
       if (requestedPodman && typeof requestedPodman === 'object' && (requestedPodman as Record<string, unknown>).directoryExtras !== undefined) {
         const requested = parseSettings(requestedPodman);
         if (!requested.directoryExtras) throw new ApiError('INVALID_PARAMS', 'directoryExtras must be a directory-only grant pair');
@@ -491,7 +504,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const sessionDir = join(host.dataDir, "sessions", context.agent.id, String(context.agent.sessionNumber));
       const identities = await Promise.all([...paths, sessionDir].map(path => mountIdentity(path)));
       identities.push(await mountIdentity(resource.relay.path, true));
-      const volumeMounts = await volumes.validate(grants, [...volumeProtectedPaths(), sessionDir, resource.relay.path]);
+      const volumeMounts = await volumes.validate(grants, [...volumeProtectedPaths(), sessionDir, resource.relay.path], grants.configVolumeDestinations ?? {});
       for (const volume of volumeMounts) args.push("--volume", volume.argument);
       for (const path of paths) args.push("--mount", bindMount(path, grants.readOnlyDirs.includes(path)));
       args.push("--mount", bindMount(sessionDir, false));
@@ -552,7 +565,7 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const config = currentConfig();
       const defaultProfile = { id: "default", name: "Default", image: config.defaultImage, network: config.network,
         containerUid: config.containerUid, containerGid: config.containerGid, env: config.env, options: config.defaultOptions, cwd: "",
-        ...grantDefaults(config), readOnlyVolumes: [], readWriteVolumes: [] };
+        ...grantDefaults(config), volumeDestinations: config.defaultVolumeDestinations, readOnlyVolumes: [], readWriteVolumes: [] };
       return { revision: settings.revision, profiles: [defaultProfile, ...config.containers] };
     });
     host.registerEndpoint("podman.choices.images", async (input, caller) => {
@@ -578,16 +591,20 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
         ...(Object.hasOwn(config.volumes, v.name) && { locked: 'Destination controlled by operator policy' }),
       })) };
     });
-    for (const mode of ["ro", "rw"] as const) host.registerEndpoint(`podman.choices.volumes.${mode}`, async (input, caller) => {
-      clientOnly(caller); z.object({}).strict().parse(input ?? {});
-      const catalog = await volumes.list(volumeProtectedPaths());
-      return { choices: catalog.volumes.filter(v => mode !== "rw" || !v.readOnly).map(v => ({ value: v.name,
-        label: `${v.name} → ${v.destination ?? '(choose container destination)'}${v.description ? ` · ${v.description}` : ''}`,
-        ...(!v.destination && { setup: { endpoint: 'podman.volume.configure', params: { name: v.name }, inputKey: 'destination', label: `Container destination for ${v.name} (absolute path inside container)` } }),
-        ...(!Object.hasOwn(config.volumes, v.name) && v.destination && { edit: { endpoint: 'podman.volume.update', params: { name: v.name }, inputKey: 'destination', label: `Edit server-wide destination for ${v.name}` } }),
-        ...(Object.hasOwn(config.volumes, v.name) && { locked: 'Destination controlled by operator policy' }),
-      })) };
-    });
+    for (const mode of ["ro", "rw"] as const) {
+      const choices = async (input: unknown, caller: Caller, globalEdit: boolean) => {
+        clientOnly(caller); z.object({}).strict().parse(input ?? {});
+        const catalog = await volumes.list(volumeProtectedPaths());
+        return { choices: catalog.volumes.filter(v => mode !== "rw" || !v.readOnly).map(v => ({ value: v.name,
+          label: `${v.name} → ${v.destination ?? '(choose container destination)'}${globalEdit ? ' · global fallback' : ' · fallback'}${v.description ? ` · ${v.description}` : ''}`,
+          ...(!v.destination && { setup: { endpoint: 'podman.volume.configure', params: { name: v.name }, inputKey: 'destination', label: `Container destination for ${v.name} (absolute path inside container)` } }),
+          ...(globalEdit && !Object.hasOwn(config.volumes, v.name) && v.destination && { edit: { endpoint: 'podman.volume.update', params: { name: v.name }, inputKey: 'destination', label: `Edit server-wide destination for ${v.name}` } }),
+          ...(Object.hasOwn(config.volumes, v.name) && { locked: 'Startup operator destination/read-only policy is locked' }),
+        })) };
+      };
+      host.registerEndpoint(`podman.choices.volumes.${mode}`, (input, caller) => choices(input, caller, false));
+      host.registerEndpoint(`podman.choices.volumes.defaults.${mode}`, (input, caller) => choices(input, caller, true));
+    }
 
     host.registerEndpoint("podman.volumes", async (input, caller: Caller) => {
       if (caller.kind !== "client") throw new ApiError("FORBIDDEN", "Only clients may discover eligible volumes");
@@ -635,7 +652,11 @@ export function createPodmanPlugin(options: PodmanPluginOptions = {}): ServerPlu
       const operations: Operation[] = [];
       const errors: Array<{ agentId: string; message: string }> = [];
       async function mutate(target: Readonly<AgentRecord>, patch: Record<string, unknown>) {
-        let op = await host.request("agent.modify", { agentId: target.id, expectedRevision: target.revision, ...patch }, caller) as Operation;
+        const safePatch = structuredClone(patch);
+        const settings = safePatch.settings as Record<string, any> | undefined;
+        const podman = settings?.extensions && (settings.extensions as Record<string, unknown>).podman as Record<string, unknown> | undefined;
+        if (podman) delete podman.configVolumeDestinations;
+        let op = await host.request("agent.modify", { agentId: target.id, expectedRevision: target.revision, ...safePatch }, caller) as Operation;
         while (["queued", "running"].includes(op.status)) op = await host.request("operation.wait", { operationId: op.id, waitMs: 1000 }, caller) as Operation;
         operations.push(op);
         if (op.status !== "completed") throw new Error(op.error?.message ?? `Mutation ${op.status}`);

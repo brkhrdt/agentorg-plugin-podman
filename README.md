@@ -303,7 +303,7 @@ containers mounting the volume can modify the same contents. Review and save
 explicitly. Reset/deletion does not delete host data or durable client registrations. Existing destinations can be edited only through the explicit volume edit action; operator-managed destinations are locked.
 
 The old `volumes` destination-policy map is retained as a deprecated public API/
-operator compatibility setting, omitted from the normal TUI form. Version-1 through version-5
+operator compatibility setting, omitted from the normal TUI form. Version-1 through version-6
 migrations preserve it, including existing RO restrictions; its entries are
 **not** silently converted into grants. These settings take effect after server
 restart. Configured mappings are ordinary policy, not persisted volume identities.
@@ -322,11 +322,12 @@ or edit the settings API, and no settings MCP tool is provided.
 | `network` (`pasta`, `slirp4netns`, `none`) | Future launches |
 | `containerUid`, `containerGid` (integers 1–65535) | Future launches |
 | `env` (unique variable **names**, not values) | Future launches |
-| `containers` (named configurations) | Newly selected agent drafts; existing snapshots unchanged |
+| `defaultVolumeDestinations` (sparse destination map) | New/reselected Default assignments; remove a key to use legacy fallback |
+| `containers` (named configurations, including sparse `volumeDestinations` overrides) | Newly selected agent drafts; existing snapshots unchanged |
 | `readOnlyDirs`, `readWriteDirs` | New agent drafts / new configurations |
 | `readOnlyVolumes`, `readWriteVolumes` | Live volume baseline for future launches; RO/RW mode wins exact-name collisions |
 | `volumes` (deprecated operator destination policy; omitted from TUI) | Server restart |
-| `volumeRegistrations` (trusted client mappings; edit only through explicit volume actions) | Future launches |
+| `volumeRegistrations` (trusted legacy global fallback; edit only through explicit volume actions) | Future assignments that do not override it |
 | `podmanExecutable` (trusted host path/PATH command) | Server restart |
 | `mcpExecutable`, `entrypointExecutable` (trusted image helpers) | Server restart |
 
@@ -336,8 +337,9 @@ preparation/wrapping hooks. Restart-only fields retain their old effective value
 and display a restart-required indicator until the server reopens. The resolved
 Podman executable, cleanup commands, protected helper paths, and legacy volume
 destination policy stay consistent throughout the current server lifetime. The
-Podman settings schema is version 6; migrations preserve versions 1–5 and backfill
-client registrations without disturbing frozen runtime/profile options.
+Podman settings schema is version 7; migrations preserve versions 1–6, initialize
+sparse destination maps, and leave legacy client registrations and frozen runtime/profile
+options unchanged.
 
 `defaultImage` changes the fallback for **subsequent** launches, including new
 children of a running ancestor whose image is not explicitly set. Explicit agent
@@ -436,12 +438,16 @@ including volumes created after the server starts. **No per-volume plugin entry,
 labels, custom plugin module or server restart is needed.** Host bind devices,
 NFS drivers and arbitrary storage plugins remain unsupported.
 
-A volume name alone does not tell the server where to mount it. The trusted client
-or TUI chooses its container destination; client registrations are persisted in
-Podman server settings. A destination can be changed only through the explicit,
-revision-fenced global edit action. Operator mappings are authoritative and locked.
-Agents can delegate grants but cannot discover volumes or choose or redirect destinations. Optional `volumes` plugin options provide defaults
-and RO-only policies for operators who want them; they are not an allowlist.
+A volume name alone does not tell the server where to mount it. Legacy client
+registrations remain the global fallback, while trusted clients can set
+`defaultVolumeDestinations` and each named configuration's sparse
+`volumeDestinations` map in one revision-fenced `organization.settings.update`.
+Default paths apply only to Default assignments; named configurations do not inherit
+them. Remove an individual map key to fall back to the legacy registration. The TUI
+labels paths as Fallback, Override, or Locked and exposes global registration editing
+only in the explicitly server-wide editor. Startup operator destinations and
+read-only restrictions always win. Path maps never grant a volume or change its RO/RW
+mode. Agents cannot discover volumes or choose, alter, or supply destination snapshots.
 
 ```sh
 podman volume create agentorg-pi-config
@@ -496,11 +502,20 @@ API clients first call the client-only `podman.volume.configure` endpoint:
 {"name": "agentorg-pi-config", "destination": "/home/pi/.pi"}
 ```
 
-This inspects the existing eligible volume and durably registers its name-to-destination
-policy in Podman server settings. Repeating the same registration is idempotent. To
-change a client-managed mapping, use the explicit `podman.volume.update` endpoint with
-the current Podman settings revision. Operator mappings cannot be overridden. Then grant it via
-`agent.create` or `agent.modify`:
+This inspects the existing eligible volume and durably records its legacy global
+name-to-destination fallback in Podman server settings. Repeating the same registration
+is idempotent. `podman.volume.update` remains the explicit revision-fenced edit for that
+global fallback. Set scoped destinations by updating `defaultVolumeDestinations` and/or
+named configurations' `volumeDestinations` in one revision-fenced server settings patch;
+these maps leave `volumeRegistrations` unchanged. Operator mappings cannot be overridden.
+For example, a single update can select a Default fallback and sparse named
+configuration overrides (with the current settings `expectedRevision`):
+
+```json
+{"namespace":"podman","expectedRevision":7,"patch":{"defaultVolumeDestinations":{"agentorg-pi-config":"/home/pi/.pi"},"containers":[{"id":"coding","name":"Coding","image":"localhost/agentorg-pi:latest","options":"--cap-drop=ALL --security-opt=no-new-privileges","network":"pasta","containerUid":1000,"containerGid":1000,"env":[],"cwd":"","readOnlyDirs":[],"readWriteDirs":[],"readOnlyVolumes":["agentorg-pi-config"],"readWriteVolumes":[],"volumeDestinations":{"agentorg-pi-config":"/home/podman/.pi"}}]}}
+```
+
+Then grant the volume via `agent.create` or `agent.modify`:
 
 ```json
 {
@@ -546,10 +561,12 @@ The plugin does not persist volume identity or read/write a pin file. Legacy
 `podman-volume-pins.json` files (and temporary siblings) are ignored and left
 untouched; no migration or cleanup occurs. Client registrations are persisted as
 trusted Podman server settings and restored before recovery. Retained agent grants
-therefore keep their destination through server restarts. A mapping already lost by
-a prior process-local implementation cannot be reconstructed automatically; register
-it again. Operator-configured mappings remain authoritative and locked. Edits validate
-active grants and persist before replacing the effective mapping; they never restart agents.
+therefore keep their legacy fallback through server restarts. A selected Default or
+named configuration receives a server-derived destination snapshot. Ordinary edits
+and restarts preserve that snapshot; reselect the configuration at the current settings
+revision to adopt edits or key resets. Children inherit the parent's snapshot. Older
+agents without a snapshot continue using legacy registrations. Operator-configured
+mappings remain authoritative and locked. Scoped settings edits never restart agents.
 
 Volume identity is the exact name. A same-name replacement before a new launch is
 accepted using the persisted client destination/RO policy (or current operator
